@@ -48,6 +48,7 @@ DECK_DATA_DIR=./_cpp_src/data cargo run --release
 
 - `DECK_DATA_DIR` — C++ engine static data directory (read-only). Optional: unset falls back to `_cpp_src/data` relative to the executable (see Build & Run); the Docker image sets `/data`
 - `DECK_RL_SEED_CACHE_FILE` / `DECK_RL_SEED_CACHE_DISABLE` — engine RL seed cache file (unset → `$DECK_DATA_DIR/rl_seed_cache.tsv`; the image sets `/cache/rl_seed_cache.tsv`) and the literal `1` kill switch; `main.rs` probes writability at startup and logs enabled / disabled / not-writable
+- `DECK_ADMIN_TOKEN` — comma-separated bearer tokens (each at least 16 characters) for the admin routes (`/update/*`); unset keeps them open and logs a warning (`admin_auth.rs`)
 - `DECK_REGISTRY_URL` — master registry base URL (plain `http`: `reqwest` is built without a TLS backend). When set, `DECK_REGISTRY_REGIONS` (default `jp,en,cn,tw,kr`) are pulled from the registry (`registry.rs`: manifest → the 39 engine keys by blob digest → `update_masterdata_from_json`, plus music metas) and the directory variables below only cover the remaining regions. `DECK_REGISTRY_REFRESH_MS` (300000, `0` disables), `DECK_REGISTRY_FETCH_CONCURRENCY` (8, clamped 1–64) and `DECK_REGISTRY_TIMEOUT_MS` (30000, at least 1000) tune it; `POST /update/masterdata/registry` and `GET /state/masterdata` expose it
 - `DECK_MASTERDATA_DIR` / `DECK_MASTERDATA_BASE_DIR` — legacy (deprecated) masterdata directory preloaded on startup; `POST /update/masterdata` (`base_dir`) is deprecated in favour of `POST /update/masterdata/registry`
 - `DECK_MASTERDATA_REGIONS` — legacy: CSV of regions to preload from the directory (default `jp,en,cn,tw,kr`)
@@ -83,11 +84,12 @@ All Rust source files are directly in `src/` — no nested modules:
 | `handlers.rs` | Axum route handler functions |
 | `models.rs` | Serde request/response types (mirrors Python `.pyi` interface) |
 | `bridge.rs` | Safe wrapper around FFI (owns the C++ handle, implements `Drop`) |
+| `admin_auth.rs` | Bearer-token check for the admin routes (`/update/*`) from `DECK_ADMIN_TOKEN` (comma-separated, at least 16 characters each; unset keeps them open with a startup warning); runs as the outermost middleware so it precedes body limits and zstd decoding |
 | `ffi.rs` | Raw `unsafe extern "C"` declarations + helper functions |
 | `state.rs` | `AppState`, `EnginePool` (reader/writer concurrency), `invalidate_userdata`; re-exports `UserdataCache` |
 | `userdata_cache.rs` | `UserdataCache`: LRU userdata payload cache with byte budget, idle TTL and region tags; `CacheStats` for `GET /cache/stats` |
-| `content_encoding.rs` | zstd HTTP content-coding middleware and the shared `MAX_BODY_BYTES` limit |
-| `masterdata.rs` | Legacy masterdata directory resolution with region-aware candidate search (the directory path and `POST /update/masterdata` are deprecated) |
+| `content_encoding.rs` | zstd HTTP content-coding middleware and the per-route body limits (`MAX_REQUEST_BODY_BYTES` 128 MiB; `MAX_BODY_BYTES` 1000 MiB only for `/update/masterdata/json`) |
+| `masterdata.rs` | Legacy masterdata directory resolution with region-aware candidate search (the directory path and `POST /update/masterdata` are deprecated); `trusted_data_roots_from_env` / `confine_to_roots`, which keep request paths (`base_dir`, `file_path`) inside configured data directories |
 | `masterdata_audit.rs` | Master data key checks shared by the registry and JSON push paths: key normalisation, non-empty key tables, missing required/optional keys, and the lock tests for the 25 required + 14 optional engine keys |
 | `registry.rs` | Master registry client: frozen engine key list (25 required + 14 optional = 39), manifest/blob/music-metas fetch, `ensure_region` (short-circuit on known `contentHash`, reload on change), preload + refresh loop, per-region `RegionMasterState` |
 | `error.rs` | `AppError` enum with `IntoResponse` impl |
@@ -97,7 +99,9 @@ All Rust source files are directly in `src/` — no nested modules:
 - **JSON library**: Use `sonic_rs`, never `serde_json`. Import `sonic_rs::json!` for constructing ad-hoc values.
 - **Blocking FFI**: C++ calls are synchronous. Always wrap in `tokio::task::block_in_place` within async handlers.
 - **Error handling**: Return `Result<_, AppError>` from handlers; errors render as `{"error": "..."}`. `Engine` (500) for C++ errors, `BadRequest` (400) for input validation, `UnprocessableEntity` (422) for deck constraints the engine cannot meet, `Timeout` (504) for pool timeouts, `UnsupportedMediaType` (415) for an unsupported `Content-Type` (the content-coding middleware returns its own 415 for unknown codings), `Upstream` (502) / `ServiceUnavailable` (503) for registry failures / registry not configured.
-- **FFI safety**: `DeckRecommend` is `Send` but not `Sync`. Concurrent access goes through `EnginePool`.
+- **FFI safety**: `DeckRecommend` is `Send` but not `Sync`. Concurrent access goes through `EnginePool`. Every `extern "C"` function in the bridge goes through `guard_status` / `guard_result`, so no exception crosses the boundary.
+- **Network input never names files**: `user_data_file_path` is refused (Rust handlers and the bridge); admin path endpoints only accept paths inside `AppState::trusted_data_roots`. Bridge input caps (user data 64 MiB, options 128 MiB, batch 256 items) and numeric option bounds live at the top of `cpp_bridge/deck_recommend_c.cpp`.
+- **Admin routes**: every route under `/update/` is an admin route guarded by `admin_auth::require_admin`; keep new admin endpoints under that prefix, and never put user-facing routes there.
 - **Optional fields**: All optional request fields use `#[serde(skip_serializing_if = "Option::is_none")]`.
 - **Comments**: Minimal — only where the logic is not self-evident.
 - **Tests**: see [Testing](#testing).
@@ -133,6 +137,7 @@ HTTP content coding is negotiated in `content_encoding.rs` (an Axum `from_fn` mi
 ## Build System
 
 - `build.zig` compiles the C++ source list from `cpp_sources.txt` + the C bridge into `libdeck_recommend.a` for Zig-backed targets
+- Every C/C++ build path defines `NDEBUG` (a failed engine `assert` would abort the service); only the `DECK_CPP_COVERAGE` test build keeps assertions. `deck_recommend_assertions_enabled()` reports the setting, a test checks it, and startup warns if it is on
 - `build.rs` resolves `DECK_CPP_SRC` / `_cpp_src` / sibling source paths, invokes Zig, and emits Cargo link metadata
 - C++ source location resolved in order: `DECK_CPP_SRC` env → `_cpp_src/` → sibling `sekai-deck-recommend-cpp/`
 - Fetch the pinned upstream source with `./scripts/prepare-cpp-engine.sh` (clones the commit in `cpp-engine.ref`, with submodules, into `_cpp_src/`)

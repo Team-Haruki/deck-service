@@ -143,6 +143,7 @@ unsafe extern "C" {
         result_len_out: *mut usize,
     ) -> *const c_char;
     pub fn deck_recommend_free_string(str_ptr: *const c_char);
+    pub fn deck_recommend_assertions_enabled() -> std::os::raw::c_int;
 }
 
 /// Convert a C error string to a Rust Result, freeing the C string.
@@ -161,7 +162,13 @@ pub unsafe fn check_error(err: *const c_char) -> Result<(), String> {
     }
 }
 
-/// Convert a Rust &str to a CString, panicking on embedded NULs.
-pub fn to_cstring(s: &str) -> CString {
-    CString::new(s).expect("string contains NUL byte")
+/// Convert a Rust &str to a CString. Request fields such as `region` reach
+/// this, so an embedded NUL is an error rather than a panic.
+pub fn to_cstring(s: &str) -> Result<CString, String> {
+    CString::new(s).map_err(|_| "string contains a NUL byte".to_owned())
+}
+
+/// Whether the linked C++ bridge was compiled with `assert` enabled.
+pub fn assertions_enabled() -> bool {
+    unsafe { deck_recommend_assertions_enabled() != 0 }
 }

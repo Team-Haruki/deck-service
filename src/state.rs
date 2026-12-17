@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,6 +32,10 @@ pub struct AppState {
     /// registry does not track; registry regions keep theirs in
     /// `masterdata_state`. Lets a client skip re-pushing identical metas.
     pub music_metas_pushed: Mutex<HashMap<String, String>>,
+    /// Canonical directories (or files) that `POST /update/masterdata` and
+    /// `POST /update/musicmetas` may read; any other path in a request is
+    /// refused. See `masterdata::trusted_data_roots_from_env`.
+    pub trusted_data_roots: Vec<PathBuf>,
 }
 
 impl AppState {

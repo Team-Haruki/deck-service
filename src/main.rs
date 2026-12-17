@@ -11,6 +11,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
+use deck_service::admin_auth::{self, AdminAuth};
 use deck_service::bridge::DeckRecommend;
 use deck_service::content_encoding;
 use deck_service::handlers;
@@ -38,6 +39,11 @@ async fn main() {
     tracing::info!("Initializing data path: {data_dir}");
     DeckRecommend::init_data_path(&data_dir).expect("Failed to init data path");
     log_rl_seed_cache_status();
+    if deck_service::ffi::assertions_enabled() {
+        tracing::warn!(
+            "C++ engine built without NDEBUG: a failed engine assertion aborts the process"
+        );
+    }
 
     let lock_warn_threshold = env_duration_ms("DECK_LOCK_WARN_MS", 1_000);
     let lock_timeout = env_duration_ms("DECK_LOCK_TIMEOUT_MS", 30_000);
@@ -94,6 +100,7 @@ async fn main() {
         registry: registry_client,
         masterdata_state: parking_lot::Mutex::new(HashMap::new()),
         music_metas_pushed: parking_lot::Mutex::new(HashMap::new()),
+        trusted_data_roots: deck_service::masterdata::trusted_data_roots_from_env(),
     });
 
     let cache_state = Arc::clone(&state);
@@ -134,6 +141,23 @@ async fn main() {
         "Initialized deck-service debug thresholds"
     );
 
+    let admin_auth = Arc::new(AdminAuth::from_env());
+    if admin_auth.is_enabled() {
+        tracing::info!("Admin routes (/update/*) require a bearer token from DECK_ADMIN_TOKEN");
+    } else {
+        tracing::warn!(
+            "DECK_ADMIN_TOKEN is unset: admin routes (/update/*) accept unauthenticated requests"
+        );
+    }
+
+    // Only the master data push carries whole snapshots; every other route,
+    // including the user-facing ones, gets the smaller request limit.
+    let masterdata_push = Router::new()
+        .route(
+            "/update/masterdata/json",
+            post(handlers::update_masterdata_from_json),
+        )
+        .layer(DefaultBodyLimit::max(content_encoding::MAX_BODY_BYTES));
     let app = Router::new()
         .route("/health", get(handlers::health))
         .route("/cache/stats", get(handlers::userdata_cache_stats))
@@ -146,10 +170,6 @@ async fn main() {
         )
         .route("/update/masterdata", post(handlers::update_masterdata))
         .route(
-            "/update/masterdata/json",
-            post(handlers::update_masterdata_from_json),
-        )
-        .route(
             "/update/masterdata/registry",
             post(handlers::update_masterdata_from_registry),
         )
@@ -159,9 +179,17 @@ async fn main() {
             "/update/musicmetas/string",
             post(handlers::update_musicmetas_from_string),
         )
-        .layer(DefaultBodyLimit::max(content_encoding::MAX_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(
+            content_encoding::MAX_REQUEST_BODY_BYTES,
+        ))
+        .merge(masterdata_push)
         .layer(axum::middleware::from_fn(
             content_encoding::zstd_content_encoding,
+        ))
+        // Outermost after tracing: admin auth runs before body limits and zstd decoding.
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&admin_auth),
+            admin_auth::require_admin,
         ))
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())

@@ -6,6 +6,10 @@ use std::process::{Command, Stdio};
 const LIB_NAME: &str = "deck_recommend";
 const BRIDGE_SOURCE: &str = "deck_recommend_c.cpp";
 const YYJSON_SOURCE: &str = "yyjson.c";
+/// Release C/C++ objects define NDEBUG so a failed engine `assert` cannot
+/// abort the whole service; bounds that matter are explicit checks that
+/// throw. Only the `DECK_CPP_COVERAGE` test build keeps assertions.
+const RELEASE_DEFINE: &str = "-DNDEBUG";
 
 fn has_cpp_layout(path: &Path) -> bool {
     path.join("src").is_dir() && path.join("3rdparty").is_dir()
@@ -227,6 +231,7 @@ fn compile_cpp_object(
         .arg(zig_target)
         .arg("-std=c++20")
         .arg("-O2")
+        .arg(RELEASE_DEFINE)
         .arg("-fno-sanitize=all")
         .arg("-I")
         .arg(cpp_src)
@@ -253,6 +258,7 @@ fn compile_c_object_zig(zig_target: &str, include_dir: &Path, source: &Path, obj
         .arg("-target")
         .arg(zig_target)
         .arg("-O2")
+        .arg(RELEASE_DEFINE)
         .arg("-fno-sanitize=all")
         .arg("-I")
         .arg(include_dir)
@@ -364,7 +370,7 @@ fn compile_native_cpp_object(
     if coverage {
         command.args(["-O0", "-g", "--coverage"]);
     } else {
-        command.arg("-O2");
+        command.args(["-O2", RELEASE_DEFINE]);
     }
 
     run_checked(&mut command, &format!("compile {}", source.display()));
@@ -390,7 +396,7 @@ fn compile_native_c_object(
     if coverage {
         command.args(["-O0", "-g", "--coverage"]);
     } else {
-        command.arg("-O2");
+        command.args(["-O2", RELEASE_DEFINE]);
     }
 
     run_checked(&mut command, &format!("compile {}", source.display()));
@@ -555,6 +561,11 @@ fn main() {
         }
     };
 
+    // Lets the tests check the archive was built with the intended NDEBUG setting.
+    println!(
+        "cargo:rustc-env=DECK_CPP_ASSERTIONS_EXPECTED={}",
+        u8::from(cpp_coverage)
+    );
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=static={LIB_NAME}");
     emit_cpp_stdlib_links(&target);

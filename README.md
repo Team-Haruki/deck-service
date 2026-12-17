@@ -168,7 +168,14 @@ Dockerfile, CI and release builds; `scripts/prepare-cpp-engine.sh` clones it int
 ## API Reference
 
 Most endpoints accept and return JSON. `/cache_userdata` and batch `/recommend`
-use the binary protocol described below. The body size limit is 1000 MB.
+use the binary protocol described below. Request bodies are limited to
+128 MiB, except `POST /update/masterdata/json` (1000 MiB), which carries whole
+master data snapshots; past the limit the response is 413.
+
+Request input is validated before it reaches the engine: a field of the wrong
+JSON type (for example `"limit": "10"` or `"filter_other_unit": 1`) or an
+integer outside the 32-bit range is rejected with an error rather than being
+read as `0`/`false`, and no option can name a file on the server.
 
 ### Health Check
 
@@ -198,9 +205,8 @@ Content-Type: application/json
 | Field | Type | Description |
 | --- | --- | --- |
 | `target` | `string` | Optimization target (`"score"`, `"skill"`, `"power"`, `"bonus"`) |
-| `algorithm` | `string` | Search algorithm (`"dfs"`, `"ga"`, `"dfs_ga"`, `"rl"`) |
+| `algorithm` | `string` | Search algorithm (`"dfs"`, `"ga"`, `"dfs_ga"`, `"rl"`, `"xbb"`; `"xbb"` is an exact branch-and-bound that returns the exact top decks within a few milliseconds, not available for `target_bonus_list`) |
 | `userdata_hash` | `string` | Hash returned by `/cache_userdata` for server-side cached userdata |
-| `user_data_file_path` | `string` | Path to user data file |
 | `user_data_str` | `string` | User data as inline JSON string |
 | `event_id` | `int` | Event ID |
 | `event_me_unit` | `string` | Memory-event simulation: `light_sound`, `idol`, `street`, `theme_park`, `school_refusal`, or `piapro`. All attributes +25%; native unit characters +75% total, plus mastery. Human units exclude virtual singers. Marathon only; cannot combine with other event/custom bonus selectors. |
@@ -211,8 +217,8 @@ Content-Type: application/json
 | `world_bloom_finale_turn` | `int` | Simulated World Bloom finale turn (`2` or `3`) |
 | `world_bloom_character_id` | `int` | World bloom character ID |
 | `challenge_live_character_id` | `int` | Challenge live character ID |
-| `limit` | `int` | Max number of result decks |
-| `member` | `int` | Deck member count |
+| `limit` | `int` | Max number of result decks (1–1000, default 10) |
+| `member` | `int` | Deck member count (2–5, default 5) |
 | `timeout_ms` | `int` | Timeout in milliseconds |
 | `rarity_*_config` | `object` | Card config per rarity (`1`, `2`, `3`, `birthday`, `4`) |
 | `single_card_configs` | `array` | Per-card overrides |
@@ -222,21 +228,26 @@ Content-Type: application/json
 | `fixed_cards` | `int[]` | Cards that must be in the deck |
 | `fixed_characters` | `int[]` | Characters that must be in the deck |
 | `forced_leader_character_id` | `int` | Force the leader card's character ID |
-| `target_bonus_list` | `int[]` | Optional exact bonus targets for `target: "bonus"` |
+| `target_bonus_list` | `int[]` | Optional exact bonus targets for `target: "bonus"` (at most 1000 entries, each 0–100000) |
 | `custom_bonus_character_ids` | `int[]` | Optional custom mixed-event bonus character IDs |
 | `custom_bonus_attr` | `string` | Optional custom mixed-event bonus attribute |
 | `custom_bonus_character_support_units` | `object` | Optional virtual singer support-unit constraints keyed by character ID |
 | `skill_reference_choose_strategy` | `string` | Skill reference strategy passed through to the engine |
 | `keep_after_training_state` | `bool` | Keep cards' existing after-training state |
 | `multi_unit_bonus_evaluation` | `string` | How area item `multi_unit` effects (JP 7.0.0+) apply: `"by_deck"` (default, the client's rule), `"force_on"`, `"force_off"`; also accepted by `/calculate` |
-| `multi_live_teammate_score_up` | `int` | Multi-live teammate score-up value |
-| `multi_live_teammate_power` | `int` | Multi-live teammate power value |
+| `multi_live_teammate_score_up` | `int` | Multi-live teammate score-up value (0–1000) |
+| `multi_live_teammate_power` | `int` | Multi-live teammate power value (0–10000000) |
 | `best_skill_as_leader` | `bool` | Prefer best skill as leader |
 | `multi_live_score_up_lower_bound` | `float` | Lower bound for multi-live score-up |
 | `skill_order_choose_strategy` | `string` | Skill order strategy passed through to the engine |
-| `specific_skill_order` | `int[]` | Explicit skill order |
-| `sa_options` | `object` | Simulated annealing parameters |
-| `ga_options` | `object` | Genetic algorithm parameters for `ga`, `dfs_ga`, and `rl` |
+| `specific_skill_order` | `int[]` | Explicit skill order; required with, and only valid for, `skill_order_choose_strategy: "specific"`; exactly `member` indices in `0..member-1` |
+| `sa_options` | `object` | Simulated annealing parameters, applied only with `algorithm: "sa"` (`run_num`, `max_iter`, `max_no_improve_iter` ≥ 1, `time_limit_ms` ≥ 0, `start_temprature` ≥ 0, `cooling_rate` in [0, 1]) |
+| `ga_options` | `object` | Genetic algorithm parameters for `ga`, `dfs_ga`, and `rl` (`pop_size` 1–100000, `parent_size` 1–`pop_size`, `elite_size` 0–`pop_size`, `max_iter` and `max_no_improve_iter` ≥ 1, `crossover_rate` and `base_mutation_rate` in [0, 1]) |
+
+`user_data_file_path` is not accepted: a request carrying it (even `null`) is
+rejected with 400. Upload user data with `/cache_userdata` and pass
+`userdata_hash`, or send it inline as `user_data_str` (at most 64 MiB; inline
+user data is used for that call only and is not cached).
 
 **Response:**
 
@@ -331,6 +342,9 @@ Request body: zstd-compressed binary protocol with exactly one JSON segment:
 }
 ```
 
+`batch_options` holds at most 256 items; items may not carry
+`user_data_file_path` (400).
+
 Response: JSON array of per-item results with `alg`, `cost_time`, `wait_time`,
 and either `result` or `error`.
 
@@ -356,8 +370,8 @@ segment.
 
 Every response carries `Accept-Encoding: zstd`: any endpoint accepts a
 `Content-Encoding: zstd` request body (for example the JSON of
-`/update/musicmetas/string`). The decoded body is held to the same 1000 MiB
-limit as an identity body (413 past it, 400 for an invalid frame); any other
+`/update/musicmetas/string`). The decoded body is held to the same limit as an
+identity body for that route (128 MiB, or 1000 MiB for `/update/masterdata/json`) (413 past it, 400 for an invalid frame); any other
 non-identity coding gets 415. JSON and text responses of 1 KiB or more are
 zstd-encoded when the request's `Accept-Encoding` allows `zstd`. Clients send
 zstd bodies only after seeing the advertisement, so old and new versions mix
@@ -420,6 +434,20 @@ GET /cache/stats
 
 See [User data cache limits](#user-data-cache-limits).
 
+### Admin authentication
+
+Every `/update/*` route is an admin route. When `DECK_ADMIN_TOKEN` is set, these
+routes require `Authorization: Bearer <token>` and answer `401` (with
+`WWW-Authenticate: Bearer`) otherwise; the check runs before the body is read or
+decompressed. `DECK_ADMIN_TOKEN` takes one or more comma-separated tokens of at
+least 16 characters, so a new token can be added before the old one is removed.
+When it is unset the admin routes stay open, as in earlier versions, and startup
+logs a warning. All other routes, including `GET /state/masterdata` and
+`GET /cache/stats`, never need the token.
+
+Rollout: deploy this version, make every caller (Haruki Cloud) send the header,
+then set `DECK_ADMIN_TOKEN` on each node.
+
 ### Update Masterdata (registry / legacy directory)
 
 ```
@@ -479,6 +507,15 @@ logged as a warning (`missing_optional_count`, `missing_optional`).
 The directory path (`POST /update/masterdata`) is not audited: its files are
 read inside the engine.
 
+`base_dir` (and the directory it resolves to) and the `file_path` of
+`POST /update/musicmetas` must lie inside a data location this process is
+configured to read: `DECK_MASTERDATA_DIR`, `DECK_MASTERDATA_BASE_DIR`,
+`DECK_MUSICMETAS_DIR`, `DECK_MUSICMETAS_BASE_DIR`, the files named by
+`DECK_MUSICMETAS_FILE_<REGION>`, or the built-in `/data`, `/masterdata` and
+`/app/data`. Paths are resolved (symlinks, `..`) first; anything else gets 400
+`path is not inside a data directory configured for this service`. A music
+metas file must be a regular file of at most 64 MiB.
+
 ### Update Music Metas (from file)
 
 ```
@@ -500,6 +537,7 @@ POST /update/musicmetas/string
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DECK_DATA_DIR` | (relative to binary) | Path to the C++ engine's static data directory |
+| `DECK_ADMIN_TOKEN` | unset | Comma-separated bearer tokens (each at least 16 characters) required by the admin routes (`/update/*`); unset keeps them open and logs a warning. See [Admin authentication](#admin-authentication) |
 | `DECK_RL_SEED_CACHE_FILE` | image: `/cache/rl_seed_cache.tsv`; binary: unset (→ `$DECK_DATA_DIR/rl_seed_cache.tsv`) | RL seed cache file read by the engine; its directory must be writable. Checked and logged at startup |
 | `DECK_RL_SEED_CACHE_DISABLE` | unset | Set to the literal `1` to disable RL seed cache persistence |
 | `DECK_REGISTRY_URL` | unset | Master registry base URL (plain http). When set, the regions in `DECK_REGISTRY_REGIONS` are loaded from `GET /v1/master/{region}/current` + `blob/{sha256}` and `GET /v1/metas/{region}/music_metas.json` instead of the directory variables below, which then only apply to regions not listed there |
@@ -597,7 +635,7 @@ The Rust replay cache uses LRU eviction, a byte budget and an idle TTL. Defaults
 - `DECK_USERDATA_CACHE_MAX_ENTRIES=128`.
 - `DECK_USERDATA_CACHE_TTL_SECONDS=1800` (30 minutes since the last cache access).
 
-Idle entries are removed on access and by a 60-second sweep. Each payload is limited to 32 MiB; compressed protocol decoding is limited to 64 MiB. Cache eviction leaves in-flight `Arc` references valid, so these limits describe retained cache data, not total process RSS. Each engine tracks at most 64 loaded hashes, matching the C++ cache capacity.
+Idle entries are removed on access and by a 60-second sweep. Each payload is limited to 32 MiB; compressed protocol decoding is limited to 64 MiB. Cache eviction leaves in-flight `Arc` references valid, so these limits describe retained cache data, not total process RSS. Each engine tracks at most 64 loaded hashes, matching the C++ cache capacity. The C++ caches (one per engine plus a process-wide one) are also bounded to about 512 MiB of parsed user data each; if they drop a hash an engine still tracks, the service replays the payload from this cache and retries once.
 
 `GET /cache/stats` reports counts, estimated bytes, limits and evictions, without payloads or user hashes. An expired or evicted hash returns `User data not found for userdata_hash`; clients must upload the snapshot again before retrying. Haruki Cloud handles this automatically.
 

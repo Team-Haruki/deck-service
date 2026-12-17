@@ -700,8 +700,8 @@ mod tests {
     use crate::masterdata_audit::KEY_MASTERDATA_TABLES;
     use crate::state::{DebugConfig, EnginePool, UserdataCache};
 
-    const MUSIC_METAS_V1: &str = r#"[{"music_id":1,"difficulty":"master","music_time":120.0}]"#;
-    const MUSIC_METAS_V2: &str = r#"[{"music_id":2,"difficulty":"master","music_time":130.0}]"#;
+    const MUSIC_METAS_V1: &str = r#"[{"music_id":1,"difficulty":"master","music_time":120.0,"skill_score_solo":[0,0,0,0,0,0],"skill_score_auto":[0,0,0,0,0,0],"skill_score_multi":[0,0,0,0,0,0]}]"#;
+    const MUSIC_METAS_V2: &str = r#"[{"music_id":2,"difficulty":"master","music_time":130.0,"skill_score_solo":[0,0,0,0,0,0],"skill_score_auto":[0,0,0,0,0,0],"skill_score_multi":[0,0,0,0,0,0]}]"#;
 
     #[test]
     fn masterdata_key_list_is_frozen() {
@@ -915,6 +915,9 @@ mod tests {
             registry,
             masterdata_state: Mutex::new(HashMap::new()),
             music_metas_pushed: Mutex::new(HashMap::new()),
+            trusted_data_roots: crate::masterdata::canonical_roots([std::env::temp_dir()
+                .to_str()
+                .unwrap()]),
         })
     }
 
@@ -1292,6 +1295,122 @@ mod tests {
         assert_eq!(not_modified(), before + 1);
         assert_eq!(digest(&state), digest_hex(MUSIC_METAS_V2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn network_requests_cannot_choose_files_to_read() {
+        use crate::handlers::{
+            calculate, recommend, update_masterdata, update_musicmetas, world_bloom_support_cards,
+        };
+        use crate::models::{UpdateMasterdataRequest, UpdateMusicmetasRequest};
+        use axum::body::Bytes;
+
+        let state = app_state(None);
+        let outside = std::path::PathBuf::from("/etc/hosts");
+        assert!(
+            !state
+                .trusted_data_roots
+                .iter()
+                .any(|root| outside.starts_with(root))
+        );
+        let status = |result: Result<axum::response::Response, crate::error::AppError>| match result
+        {
+            Ok(response) => response.status(),
+            Err(err) => err.into_response().status(),
+        };
+
+        for path in ["/etc/hosts", "/dev/zero", "/etc/../etc/hosts", ""] {
+            let musicmetas = update_musicmetas(
+                State(state.clone()),
+                axum::Json(UpdateMusicmetasRequest {
+                    file_path: path.into(),
+                    region: "jp".into(),
+                }),
+            )
+            .await;
+            let err = musicmetas.unwrap_err();
+            assert!(
+                err.to_string().contains("not inside a data directory"),
+                "{err}"
+            );
+        }
+        for path in ["/etc", "/"] {
+            let result = update_masterdata(
+                State(state.clone()),
+                axum::Json(UpdateMasterdataRequest {
+                    base_dir: path.into(),
+                    region: "jp".into(),
+                }),
+            )
+            .await;
+            assert_eq!(status(result), StatusCode::BAD_REQUEST, "{path}");
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        for body in [
+            r#"{"region":"jp","live_type":"multi","music_id":1,"music_diff":"master","user_data_file_path":"/etc/hosts"}"#,
+            r#"{"region":"jp","live_type":"multi","music_id":1,"music_diff":"master","user_data_file_path":null}"#,
+        ] {
+            let result = recommend(State(state.clone()), headers.clone(), Bytes::from(body)).await;
+            assert_eq!(status(result), StatusCode::BAD_REQUEST, "{body}");
+        }
+        let world_bloom = world_bloom_support_cards(
+            State(state.clone()),
+            Bytes::from_static(
+                br#"{"region":"jp","user_data_file_path":"/etc/hosts","event_id":1,"world_bloom_character_id":21}"#,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(world_bloom, Err(crate::error::AppError::BadRequest(msg)) if msg.contains("user_data_file_path"))
+        );
+        let calculated = calculate(
+            State(state.clone()),
+            Bytes::from_static(
+                br#"{"mode":"deck","region":"jp","user_data_str":"{}","user_data_file_path":"/etc/hosts"}"#,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(calculated, Err(crate::error::AppError::BadRequest(msg)) if msg.contains("user_data_file_path"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_recommend_rejects_paths_and_oversized_batches() {
+        use crate::handlers::{MAX_BATCH_ITEMS, recommend};
+        use axum::body::Bytes;
+
+        let state = app_state(None);
+        let frame = |payload: &str| {
+            let mut framed = (payload.len() as u32).to_be_bytes().to_vec();
+            framed.extend_from_slice(payload.as_bytes());
+            Bytes::from(ruzstd::encoding::compress_to_vec(
+                std::io::Cursor::new(framed),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            ))
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/octet-stream".parse().unwrap(),
+        );
+
+        let too_many = format!(
+            r#"{{"region":"jp","userdata_hash":"h","batch_options":[{}]}}"#,
+            vec!["{}"; MAX_BATCH_ITEMS + 1].join(",")
+        );
+        let err = recommend(State(state.clone()), headers.clone(), frame(&too_many))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 256"), "{err}");
+
+        let with_path = r#"{"region":"jp","userdata_hash":"h","batch_options":[{"user_data_file_path":"/etc/hosts"}]}"#;
+        let err = recommend(State(state), headers, frame(with_path))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("user_data_file_path"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

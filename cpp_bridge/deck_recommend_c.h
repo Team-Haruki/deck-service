@@ -167,6 +167,10 @@ const char* deck_recommend_get_world_bloom_support_cards_n(
 // Free a string returned by any of the above functions
 void deck_recommend_free_string(const char* str);
 
+// 1 when the bridge was compiled with C assertions enabled (no NDEBUG), else 0.
+// Release builds must report 0: a failed assert aborts the whole process.
+int deck_recommend_assertions_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

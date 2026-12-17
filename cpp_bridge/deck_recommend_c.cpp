@@ -21,11 +21,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -43,6 +45,37 @@
 
 namespace {
 constexpr int kMaxRecommendTimeoutMs = 5000;
+
+// Input size caps. The largest real user suite seen is ~20 MB of JSON, music
+// metas are ~2.3 MB and the engine's JP master data keys total ~55 MB, so each
+// cap leaves several times headroom while keeping one call from asking for
+// unbounded memory.
+constexpr std::size_t kMiB = std::size_t{1} << 20;
+constexpr std::size_t kMaxUserdataBytes = 64 * kMiB;
+// Recommend/calculate options may embed the user data as an escaped string.
+constexpr std::size_t kMaxOptionsBytes = 2 * kMaxUserdataBytes;
+constexpr std::size_t kMaxMusicMetasBytes = 64 * kMiB;
+// Admin master data pushes; the HTTP limit for that route is 1000 MiB.
+constexpr std::size_t kMaxMasterdataBytes = 1024 * kMiB;
+constexpr std::size_t kMaxBatchItems = 256;
+// Estimated parsed user data retained per cache (the process-wide store and
+// each handle). Real suites parse to a few MB, so the 64-entry count cap is
+// the bound in normal use and this one only stops oversized payloads.
+constexpr std::size_t kMaxCachedUserdataBytes = 512 * kMiB;
+
+// Numeric option bounds. Larger values are never useful, and some would
+// overflow engine arithmetic (limit * 4, bonus * 2) or allocate without bound.
+constexpr int kMaxLimit = 1000;
+constexpr int kMaxGaPopSize = 100000;
+constexpr std::size_t kMaxTargetBonusListSize = 1000;
+constexpr int kMaxTargetBonus = 100000;
+constexpr int kMaxMultiTeammateScoreUp = 1000;
+constexpr int kMaxMultiTeammatePower = 10000000;
+// A solo live has five card skills plus the encore.
+constexpr std::size_t kMaxLiveSkills = 6;
+
+// Returned when even the error message cannot be allocated; never freed.
+constexpr char kOutOfMemoryError[] = "out of memory";
 }
 
 // ---- helpers ----
@@ -60,8 +93,27 @@ static char* alloc_cstr(const std::string& s, size_t* len_out) {
     return alloc_cstr(s);
 }
 
-static char* alloc_error(const std::string& msg) {
-    return alloc_cstr(msg);
+// Never throws: an error path must not let bad_alloc escape extern "C".
+static const char* alloc_error(const char* msg) noexcept {
+    try {
+        return alloc_cstr(std::string(msg ? msg : "unknown error"));
+    } catch (...) {
+        return kOutOfMemoryError;
+    }
+}
+
+static std::string size_limit_message(const std::string& source, std::size_t limit) {
+    const std::string amount = limit % kMiB == 0
+        ? std::to_string(limit / kMiB) + " MiB"
+        : std::to_string(limit) + " byte";
+    return source + " exceeds the " + amount + " limit.";
+}
+
+static std::string require_cstr(const char* value, const char* name) {
+    if (!value) {
+        throw std::invalid_argument(std::string(name) + " is required.");
+    }
+    return std::string(value);
 }
 
 static size_t nullable_cstr_size(const char* value) {
@@ -139,16 +191,24 @@ static std::string json_read_error_message(const yyjson_read_err& err) {
     return err.msg ? std::string(err.msg) : std::string("unknown error");
 }
 
-static json_doc parse_json_bytes(const char* data, size_t len, const std::string& source) {
+static json_doc parse_json_bytes(
+    const char* data,
+    size_t len,
+    const std::string& source,
+    size_t max_bytes = kMaxOptionsBytes
+) {
     if (!data || len == 0) {
         throw std::runtime_error("Failed to parse " + source + ": empty JSON input");
     }
+    if (len > max_bytes) {
+        throw std::invalid_argument(size_limit_message(source, max_bytes));
+    }
 
     yyjson_read_err err{};
-    std::string padded(data, len);
-    padded.resize(len + YYJSON_PADDING_SIZE);
+    // Without YYJSON_READ_INSITU yyjson neither modifies the input nor needs
+    // padding, so the caller's buffer is read directly instead of copied.
     yyjson_doc* parsed = yyjson_read_opts(
-        padded.data(),
+        const_cast<char*>(data),
         len,
         YYJSON_READ_NOFLAG,
         nullptr,
@@ -185,12 +245,67 @@ static std::string extract_json_string_or_dump(const json_view& value) {
     return dump_json(value);
 }
 
+// Typed read that refuses a value of the wrong JSON type or out of the target
+// range: json_view::get<T>() would silently turn those into 0/false/"" or a
+// truncated integer.
+template <typename T>
+static T json_strict(const json_view& value, const std::string& name) {
+    auto* raw = const_cast<yyjson_val*>(value.raw());
+    if constexpr (std::is_same_v<T, std::string>) {
+        if (!yyjson_is_str(raw)) {
+            throw std::invalid_argument(name + " must be a string.");
+        }
+        return std::string(yyjson_get_str(raw), yyjson_get_len(raw));
+    } else if constexpr (std::is_same_v<T, bool>) {
+        if (!yyjson_is_bool(raw)) {
+            throw std::invalid_argument(name + " must be a boolean.");
+        }
+        return yyjson_get_bool(raw);
+    } else if constexpr (std::is_same_v<T, int>) {
+        if (yyjson_is_sint(raw)) {
+            const int64_t number = yyjson_get_sint(raw);
+            if (number >= std::numeric_limits<int>::min() && number <= std::numeric_limits<int>::max()) {
+                return static_cast<int>(number);
+            }
+        } else if (yyjson_is_uint(raw)) {
+            const uint64_t number = yyjson_get_uint(raw);
+            if (number <= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                return static_cast<int>(number);
+            }
+        } else {
+            throw std::invalid_argument(name + " must be an integer.");
+        }
+        throw std::invalid_argument(name + " is out of range.");
+    } else if constexpr (std::is_same_v<T, double>) {
+        if (!yyjson_is_num(raw)) {
+            throw std::invalid_argument(name + " must be a number.");
+        }
+        const double number = yyjson_get_num(raw);
+        if (!std::isfinite(number)) {
+            throw std::invalid_argument(name + " must be finite.");
+        }
+        return number;
+    } else if constexpr (std::is_same_v<T, std::vector<int>>) {
+        if (!yyjson_is_arr(raw)) {
+            throw std::invalid_argument(name + " must be an array.");
+        }
+        std::vector<int> result;
+        result.reserve(value.size());
+        for (const auto& item : value) {
+            result.push_back(json_strict<int>(item, name + " entries"));
+        }
+        return result;
+    } else {
+        static_assert(!sizeof(T), "unsupported json_strict type");
+    }
+}
+
 template <typename T>
 static std::optional<T> json_opt(const json_view& opts, const char* key) {
     if (!opts.contains(key) || opts[key].is_null()) {
         return std::nullopt;
     }
-    return opts[key].get<T>();
+    return json_strict<T>(opts[key], key);
 }
 
 static std::string context_value_or_json(
@@ -320,7 +435,7 @@ static int require_int_field(const json_view& opts, const std::string& key) {
     if (!opts.contains(key) || !opts[key].is_number_integer()) {
         throw std::invalid_argument(key + " is required.");
     }
-    return opts[key].get<int>();
+    return json_strict<int>(opts[key], key);
 }
 
 static bool has_int_field(const json_view& opts, const std::string& key) {
@@ -402,6 +517,13 @@ static std::optional<std::vector<LiveSkill>> parse_live_skills(const json_view& 
         throw std::invalid_argument("skills must be an array.");
     }
 
+    // getSoloLiveSkill places the skills into six fixed slots.
+    if (opts["skills"].size() > kMaxLiveSkills) {
+        throw std::invalid_argument(
+            "skills must not contain more than " + std::to_string(kMaxLiveSkills) + " entries."
+        );
+    }
+
     std::vector<LiveSkill> liveSkills{};
     for (const auto& item : opts["skills"]) {
         if (!item.is_object()) {
@@ -409,12 +531,12 @@ static std::optional<std::vector<LiveSkill>> parse_live_skills(const json_view& 
         }
         LiveSkill liveSkill{};
         if (item.contains("seq") && item["seq"].is_number_integer()) {
-            liveSkill.seq = item["seq"].get<int>();
+            liveSkill.seq = json_strict<int>(item["seq"], "seq");
         }
         if (item.contains("cardId") && item["cardId"].is_number_integer()) {
-            liveSkill.cardId = item["cardId"].get<int>();
+            liveSkill.cardId = json_strict<int>(item["cardId"], "cardId");
         } else if (item.contains("card_id") && item["card_id"].is_number_integer()) {
-            liveSkill.cardId = item["card_id"].get<int>();
+            liveSkill.cardId = json_strict<int>(item["card_id"], "card_id");
         } else {
             throw std::invalid_argument("skills entries require cardId.");
         }
@@ -424,36 +546,16 @@ static std::optional<std::vector<LiveSkill>> parse_live_skills(const json_view& 
 }
 
 static void apply_card_config(CardConfig& dst, const json_view& src) {
-    if (src.contains("disable") && !src["disable"].is_null()) {
-        dst.disable = src["disable"].get<bool>();
-    }
-    if (src.contains("level_max") && !src["level_max"].is_null()) {
-        dst.rankMax = src["level_max"].get<bool>();
-    }
-    if (src.contains("episode_read") && !src["episode_read"].is_null()) {
-        dst.episodeRead = src["episode_read"].get<bool>();
-    }
-    if (src.contains("master_max") && !src["master_max"].is_null()) {
-        dst.masterMax = src["master_max"].get<bool>();
-    }
-    if (src.contains("skill_max") && !src["skill_max"].is_null()) {
-        dst.skillMax = src["skill_max"].get<bool>();
-    }
-    if (src.contains("canvas") && !src["canvas"].is_null()) {
-        dst.canvas = src["canvas"].get<bool>();
-    }
-    if (src.contains("level") && !src["level"].is_null()) {
-        dst.level = src["level"].get<int>();
-    }
-    if (src.contains("skill_level") && !src["skill_level"].is_null()) {
-        dst.skillLevel = src["skill_level"].get<int>();
-    }
-    if (src.contains("master_rank") && !src["master_rank"].is_null()) {
-        dst.masterRank = src["master_rank"].get<int>();
-    }
-    if (src.contains("episode_read_count") && !src["episode_read_count"].is_null()) {
-        dst.episodeReadCount = src["episode_read_count"].get<int>();
-    }
+    if (auto value = json_opt<bool>(src, "disable")) dst.disable = *value;
+    if (auto value = json_opt<bool>(src, "level_max")) dst.rankMax = *value;
+    if (auto value = json_opt<bool>(src, "episode_read")) dst.episodeRead = *value;
+    if (auto value = json_opt<bool>(src, "master_max")) dst.masterMax = *value;
+    if (auto value = json_opt<bool>(src, "skill_max")) dst.skillMax = *value;
+    if (auto value = json_opt<bool>(src, "canvas")) dst.canvas = *value;
+    if (auto value = json_opt<int>(src, "level")) dst.level = *value;
+    if (auto value = json_opt<int>(src, "skill_level")) dst.skillLevel = *value;
+    if (auto value = json_opt<int>(src, "master_rank")) dst.masterRank = *value;
+    if (auto value = json_opt<int>(src, "episode_read_count")) dst.episodeReadCount = *value;
 }
 
 static yyjson_mut_val* recommend_deck_to_json(yyjson_mut_doc* doc, const RecommendDeck& deck) {
@@ -526,7 +628,7 @@ static const std::map<std::string, Region> REGION_MAP = {
 
 static const std::set<std::string> VALID_TARGETS = {"score","skill","power","bonus"};
 static const std::set<std::string> VALID_ALGORITHMS = {
-    "sa", "dfs", "ga", "dfs_ga", "dfs-ga", "rl"
+    "sa", "dfs", "ga", "dfs_ga", "dfs-ga", "rl", "xbb"
 };
 static const std::set<std::string> VALID_MUSIC_DIFFS = {"easy","normal","hard","expert","master","append"};
 static const std::set<std::string> VALID_LIVE_TYPES = {"multi","solo","challenge","cheerful","auto","mysekai","challenge_auto"};
@@ -602,38 +704,110 @@ SharedRegionDataStore& shared_region_data_store() {
     static SharedRegionDataStore instance;
     return instance;
 }
+}
 
+template <typename T>
+static std::size_t vector_bytes(const std::vector<T>& values) {
+    return values.capacity() * sizeof(T);
+}
+
+// Approximate heap footprint of parsed user data, used to bound the caches.
+static std::size_t estimate_userdata_bytes(const UserData& userdata) {
+    std::size_t bytes = sizeof(UserData) + userdata.path.capacity();
+    bytes += vector_bytes(userdata.userAreas);
+    for (const auto& area : userdata.userAreas) {
+        bytes += vector_bytes(area.actionSets) + vector_bytes(area.areaItems);
+    }
+    bytes += vector_bytes(userdata.userCards);
+    for (const auto& card : userdata.userCards) {
+        bytes += vector_bytes(card.episodes);
+    }
+    bytes += vector_bytes(userdata.userChallengeLiveSoloDecks);
+    bytes += vector_bytes(userdata.userCharacters);
+    bytes += vector_bytes(userdata.userDecks);
+    bytes += vector_bytes(userdata.userHonors);
+    bytes += vector_bytes(userdata.userMysekaiCanvases);
+    bytes += vector_bytes(userdata.userMysekaiFixtureGameCharacterPerformanceBonuses);
+    bytes += vector_bytes(userdata.userMysekaiGates);
+    bytes += vector_bytes(userdata.userWorldBloomSupportDecks);
+    return bytes;
+}
+
+// FIFO cache keyed by userdata hash, bounded by entry count and estimated
+// bytes. The newest entry is always kept, even when it alone exceeds the byte
+// budget, because the caller is about to use it. Not thread-safe by itself.
+template <typename Ptr>
+class BoundedUserdataCache {
+    struct Entry {
+        Ptr userdata;
+        std::size_t bytes = 0;
+    };
+    std::unordered_map<std::string, Entry> entries_;
+    std::deque<std::string> order_;
+    std::size_t bytes_ = 0;
+    std::size_t max_entries_;
+    std::size_t max_bytes_;
+
+public:
+    BoundedUserdataCache(std::size_t max_entries, std::size_t max_bytes)
+        : max_entries_(max_entries), max_bytes_(max_bytes) {}
+
+    void put(const std::string& userdata_hash, Ptr userdata, std::size_t bytes) {
+        auto it = entries_.find(userdata_hash);
+        if (it == entries_.end()) {
+            order_.push_back(userdata_hash);
+        } else {
+            bytes_ -= it->second.bytes;
+        }
+        entries_[userdata_hash] = Entry{std::move(userdata), bytes};
+        bytes_ += bytes;
+
+        while (order_.size() > 1 && (order_.size() > max_entries_ || bytes_ > max_bytes_)) {
+            auto oldest = order_.front();
+            order_.pop_front();
+            auto evicted = entries_.find(oldest);
+            if (evicted != entries_.end()) {
+                bytes_ -= evicted->second.bytes;
+                entries_.erase(evicted);
+            }
+        }
+    }
+
+    const Ptr* find(const std::string& userdata_hash) const {
+        auto it = entries_.find(userdata_hash);
+        return it == entries_.end() ? nullptr : &it->second.userdata;
+    }
+
+    std::size_t size() const { return entries_.size(); }
+    std::size_t bytes() const { return bytes_; }
+};
+
+namespace {
 class SharedUserdataStore {
     mutable std::shared_mutex mutex_;
-    std::unordered_map<std::string, std::shared_ptr<const UserData>> entries_;
-    std::deque<std::string> order_;
-
-    static constexpr std::size_t max_entries = 64;
+    BoundedUserdataCache<std::shared_ptr<const UserData>> entries_{64, kMaxCachedUserdataBytes};
 
 public:
     void remember(const std::string& userdata_hash, const std::shared_ptr<UserData>& userdata) {
         auto snapshot = std::make_shared<const UserData>(*userdata);
+        const auto bytes = estimate_userdata_bytes(*snapshot);
 
         std::unique_lock lock(mutex_);
-        if (!entries_.count(userdata_hash)) {
-            order_.push_back(userdata_hash);
-        }
-        entries_[userdata_hash] = std::move(snapshot);
-
-        while (order_.size() > max_entries) {
-            auto oldest = order_.front();
-            order_.pop_front();
-            entries_.erase(oldest);
-        }
+        entries_.put(userdata_hash, std::move(snapshot), bytes);
     }
 
     std::shared_ptr<UserData> clone(const std::string& userdata_hash) const {
-        std::shared_lock lock(mutex_);
-        auto it = entries_.find(userdata_hash);
-        if (it == entries_.end()) {
-            return nullptr;
+        std::shared_ptr<const UserData> snapshot;
+        {
+            std::shared_lock lock(mutex_);
+            auto found = entries_.find(userdata_hash);
+            if (!found) {
+                return nullptr;
+            }
+            snapshot = *found;
         }
-        return std::make_shared<UserData>(*it->second);
+        // Copy outside the lock; the snapshot is immutable and kept alive here.
+        return std::make_shared<UserData>(*snapshot);
     }
 };
 
@@ -649,30 +823,37 @@ class SekaiDeckRecommendC {
 #ifdef DECK_BRIDGE_UNIT_TEST
 public:
 #endif
-    std::unordered_map<std::string, std::shared_ptr<UserData>> userdata_cache;
-    std::deque<std::string> userdata_cache_order;
-
-    static constexpr std::size_t max_userdata_cache_entries = 64;
+    // Handle-local; the Rust EnginePool lends a handle to one thread at a time,
+    // and recommend_batch only reads it inside its parallel region.
+    BoundedUserdataCache<std::shared_ptr<UserData>> userdata_cache{64, kMaxCachedUserdataBytes};
 
     void remember_userdata(
         const std::string& userdata_hash,
         const std::shared_ptr<UserData>& userdata,
         bool share_with_process_cache = true
     ) {
-        if (!userdata_cache.count(userdata_hash)) {
-            userdata_cache_order.push_back(userdata_hash);
-        }
-        userdata_cache[userdata_hash] = userdata;
-
-        while (userdata_cache_order.size() > max_userdata_cache_entries) {
-            auto oldest = userdata_cache_order.front();
-            userdata_cache_order.pop_front();
-            userdata_cache.erase(oldest);
-        }
+        userdata_cache.put(userdata_hash, userdata, estimate_userdata_bytes(*userdata));
 
         if (share_with_process_cache) {
             shared_userdata_store().remember(userdata_hash, userdata);
         }
+    }
+
+    std::shared_ptr<UserData> cached_or_shared_userdata(const std::string& userdata_hash) {
+        if (const auto* cached = userdata_cache.find(userdata_hash)) {
+            return *cached;
+        }
+        return attach_shared_userdata(userdata_hash);
+    }
+
+    static std::shared_ptr<UserData> load_inline_userdata(const json_view& value) {
+        auto userdata_str = extract_json_string_or_dump(value);
+        if (userdata_str.size() > kMaxUserdataBytes) {
+            throw std::invalid_argument(size_limit_message("user data", kMaxUserdataBytes));
+        }
+        auto userdata = std::make_shared<UserData>();
+        userdata->loadFromString(userdata_str);
+        return userdata;
     }
 
     std::shared_ptr<UserData> attach_shared_userdata(const std::string& userdata_hash) {
@@ -689,49 +870,39 @@ public:
         const char* forced_userdata_hash = nullptr,
         size_t forced_userdata_hash_len = 0
     ) {
+        // Options come from the network: they must never name a server-side
+        // file. Reject the field outright rather than silently ignoring it.
+        if (opts.contains("user_data_file_path")) {
+            throw std::invalid_argument(
+                "user_data_file_path is not supported; use userdata_hash or user_data_str."
+            );
+        }
+
         if (forced_userdata_hash && forced_userdata_hash_len > 0) {
-            std::string userdata_hash(forced_userdata_hash, forced_userdata_hash_len);
-            auto it = userdata_cache.find(userdata_hash);
-            if (it == userdata_cache.end()) {
-                return attach_shared_userdata(userdata_hash);
-            }
-            return it->second;
+            return cached_or_shared_userdata(
+                std::string(forced_userdata_hash, forced_userdata_hash_len)
+            );
         }
 
         if (opts.contains("userdata_hash") && !opts["userdata_hash"].is_null()) {
             if (!opts["userdata_hash"].is_string()) {
                 throw std::invalid_argument("userdata_hash must be a string.");
             }
-
-            std::string userdata_hash = opts["userdata_hash"].get<std::string>();
-            auto it = userdata_cache.find(userdata_hash);
-            if (it == userdata_cache.end()) {
-                return attach_shared_userdata(userdata_hash);
-            }
-            return it->second;
+            return cached_or_shared_userdata(json_strict<std::string>(opts["userdata_hash"], "userdata_hash"));
         }
 
-        auto userdata = std::make_shared<UserData>();
-        if (opts.contains("user_data_file_path") && opts["user_data_file_path"].is_string()) {
-            userdata->loadFromFile(opts["user_data_file_path"].get<std::string>());
-            return userdata;
-        }
-
-        const char* user_data_key = nullptr;
+        // Inline user data serves this call only. It is not cached: that would
+        // evict hashes the service tracks as loaded and let one request retain
+        // memory for later ones.
         if (opts.contains("user_data_str") && !opts["user_data_str"].is_null()) {
-            user_data_key = "user_data_str";
-        } else if (opts.contains("user_data") && !opts["user_data"].is_null()) {
-            user_data_key = "user_data";
+            return load_inline_userdata(opts["user_data_str"]);
         }
-        if (user_data_key != nullptr) {
-            auto userdata_str = extract_json_string_or_dump(opts[user_data_key]);
-            userdata->loadFromString(userdata_str);
-            remember_userdata(hash_userdata_payload(userdata_str), userdata);
-            return userdata;
+        if (opts.contains("user_data") && !opts["user_data"].is_null()) {
+            return load_inline_userdata(opts["user_data"]);
         }
 
         throw std::invalid_argument(
-            "Either userdata_hash, user_data_file_path, user_data_str or user_data is required."
+            "Either userdata_hash, user_data_str or user_data is required."
         );
     }
 
@@ -785,11 +956,11 @@ public:
 
         if (mode == "live_full") {
             if (has_int_field(opts, "character_id")) {
-                auto challengeDeck = deckService.getChallengeLiveSoloDeck(opts["character_id"].get<int>());
+                auto challengeDeck = deckService.getChallengeLiveSoloDeck(json_strict<int>(opts["character_id"], "character_id"));
                 return deckService.getChallengeLiveSoloDeckCards(challengeDeck);
             }
             if (has_int_field(opts, "deck_id")) {
-                auto userDeck = deckService.getDeck(opts["deck_id"].get<int>());
+                auto userDeck = deckService.getDeck(json_strict<int>(opts["deck_id"], "deck_id"));
                 return deckService.getDeckCards(userDeck);
             }
             throw std::invalid_argument("Either deck_id or character_id is required.");
@@ -917,7 +1088,7 @@ public:
             const std::string cid_key = raw_cid_key ? std::string(raw_cid_key) : std::string();
             json_view value(yyjson_obj_iter_get_val(key));
             int cid = parse_custom_bonus_character_id_key(cid_key, value);
-            std::string unit_name = value.get<std::string>();
+            std::string unit_name = json_strict<std::string>(value, "custom bonus support unit");
             if (cid < 21 || cid > 26) {
                 throw std::invalid_argument(
                     "custom bonus support unit is only valid for virtual singer characters."
@@ -980,7 +1151,7 @@ public:
         const json_view& opts,
         const DataProvider& dp
     ) {
-        int turn = opts["world_bloom_event_turn"].get<int>();
+        int turn = json_strict<int>(opts["world_bloom_event_turn"], "world_bloom_event_turn");
         if (turn < 1 || turn > 3) {
             throw std::invalid_argument("Invalid world bloom event turn.");
         }
@@ -1035,8 +1206,8 @@ public:
         if (!has_event_attr || !has_event_unit) {
             throw std::invalid_argument("event_attr and event_unit must be specified together.");
         }
-        std::string event_attr = opts["event_attr"].get<std::string>();
-        std::string event_unit = opts["event_unit"].get<std::string>();
+        std::string event_attr = json_strict<std::string>(opts["event_attr"], "event_attr");
+        std::string event_unit = json_strict<std::string>(opts["event_unit"], "event_unit");
         if (!VALID_EVENT_ATTRS.count(event_attr)) {
             throw std::invalid_argument("Invalid event attr: " + event_attr);
         }
@@ -1143,6 +1314,17 @@ public:
         if (config.target != RecommendTarget::Bonus) {
             throw std::invalid_argument("target_bonus_list is only valid for bonus target.");
         }
+        if (bonus_list->size() > kMaxTargetBonusListSize) {
+            throw std::invalid_argument(
+                "target_bonus_list must not contain more than "
+                + std::to_string(kMaxTargetBonusListSize) + " entries."
+            );
+        }
+        for (int bonus : *bonus_list) {
+            if (bonus < 0 || bonus > kMaxTargetBonus) {
+                throw std::invalid_argument("Invalid target bonus: " + std::to_string(bonus));
+            }
+        }
         config.bonusList = *bonus_list;
     }
 
@@ -1163,6 +1345,7 @@ public:
             config.algorithm = RecommendAlgorithm::DFS_GA;
         }
         if (algorithm == "rl") config.algorithm = RecommendAlgorithm::RL;
+        if (algorithm == "xbb") config.algorithm = RecommendAlgorithm::XBB;
     }
 
     static void apply_music_and_size_options(
@@ -1181,8 +1364,8 @@ public:
         }, "Music meta not found for musicId: " + std::to_string(config.musicId));
 
         config.limit = json_opt<int>(opts, "limit").value_or(10);
-        if (config.limit < 1) {
-            throw std::invalid_argument("Invalid limit.");
+        if (config.limit < 1 || config.limit > kMaxLimit) {
+            throw std::invalid_argument("Invalid limit: " + std::to_string(config.limit));
         }
         config.member = json_opt<int>(opts, "member").value_or(5);
         if (config.member < 2 || config.member > 5) {
@@ -1280,8 +1463,30 @@ public:
         if (order_strategy == "max") config.liveSkillOrder = LiveSkillOrder::best;
         if (order_strategy == "min") config.liveSkillOrder = LiveSkillOrder::worst;
         if (order_strategy == "specific") config.liveSkillOrder = LiveSkillOrder::specific;
-        if (auto specific_order = json_opt<std::vector<int>>(opts, "specific_skill_order")) {
+        // Same rules as the Python/wasm bindings; needs config.member.
+        auto specific_order = json_opt<std::vector<int>>(opts, "specific_skill_order");
+        // Haruki Cloud sends the order together with a user-chosen non-specific
+        // strategy; the engine only reads it for "specific", so it is ignored
+        // otherwise, as before.
+        if (specific_order && order_strategy != "specific") {
+            specific_order.reset();
+        }
+        if (specific_order) {
+            if (static_cast<int>(specific_order->size()) != config.member) {
+                throw std::invalid_argument("specific_skill_order size must equal to member count.");
+            }
+            for (int skill_index : *specific_order) {
+                if (skill_index < 0 || skill_index >= config.member) {
+                    throw std::invalid_argument(
+                        "Invalid specific skill order index: " + std::to_string(skill_index)
+                    );
+                }
+            }
             config.specificSkillOrder = *specific_order;
+        } else if (order_strategy == "specific") {
+            throw std::invalid_argument(
+                "specific_skill_order is required when skill_order_choose_strategy is specific."
+            );
         }
     }
 
@@ -1297,12 +1502,22 @@ public:
                     "multi_live_teammate_score_up is only valid for multi live."
                 );
             }
+            if (*score_up < 0 || *score_up > kMaxMultiTeammateScoreUp) {
+                throw std::invalid_argument(
+                    "Invalid multi live teammate score up: " + std::to_string(*score_up)
+                );
+            }
             config.multiTeammateScoreUp = *score_up;
         }
         if (auto power = json_opt<int>(opts, "multi_live_teammate_power")) {
             if (!is_multi) {
                 throw std::invalid_argument(
                     "multi_live_teammate_power is only valid for multi live."
+                );
+            }
+            if (*power < 0 || *power > kMaxMultiTeammatePower) {
+                throw std::invalid_argument(
+                    "Invalid multi live teammate power: " + std::to_string(*power)
                 );
             }
             config.multiTeammatePower = *power;
@@ -1330,9 +1545,16 @@ public:
         }
         if (opts.contains("single_card_configs") && opts["single_card_configs"].is_array()) {
             for (const auto& item : opts["single_card_configs"]) {
+                if (!item.is_object()) {
+                    throw std::invalid_argument("single_card_configs entries must be objects.");
+                }
+                if (!item.contains("card_id")) {
+                    throw std::invalid_argument("single_card_configs entries require card_id.");
+                }
+                const int card_id = json_strict<int>(item["card_id"], "card_id");
                 CardConfig card_config{};
                 apply_card_config(card_config, item);
-                config.singleCardConfig[item["card_id"].get<int>()] = card_config;
+                config.singleCardConfig[card_id] = card_config;
             }
         }
         if (auto support_master_max = json_opt<bool>(opts, "support_master_max")) {
@@ -1348,46 +1570,44 @@ public:
             return;
         }
         const auto sa = opts["sa_options"];
-        if (sa.contains("run_num")) config.saRunCount = sa["run_num"].get<int>();
+        if (auto value = json_opt<int>(sa, "run_num")) config.saRunCount = *value;
         if (config.saRunCount < 1) {
             throw std::invalid_argument("Invalid sa run count: " + std::to_string(config.saRunCount));
         }
-        if (sa.contains("seed")) config.saSeed = sa["seed"].get<int>();
-        if (sa.contains("max_iter")) config.saMaxIter = sa["max_iter"].get<int>();
+        if (auto value = json_opt<int>(sa, "seed")) config.saSeed = *value;
+        if (auto value = json_opt<int>(sa, "max_iter")) config.saMaxIter = *value;
         if (config.saMaxIter < 1) {
             throw std::invalid_argument("Invalid sa max iter: " + std::to_string(config.saMaxIter));
         }
-        if (sa.contains("max_no_improve_iter")) {
-            config.saMaxIterNoImprove = sa["max_no_improve_iter"].get<int>();
+        if (auto value = json_opt<int>(sa, "max_no_improve_iter")) {
+            config.saMaxIterNoImprove = *value;
         }
         if (config.saMaxIterNoImprove < 1) {
             throw std::invalid_argument(
                 "Invalid sa max no improve iter: " + std::to_string(config.saMaxIterNoImprove)
             );
         }
-        if (sa.contains("time_limit_ms")) config.saMaxTimeMs = sa["time_limit_ms"].get<int>();
+        if (auto value = json_opt<int>(sa, "time_limit_ms")) config.saMaxTimeMs = *value;
         if (config.saMaxTimeMs < 0) {
             throw std::invalid_argument("Invalid sa max time ms: " + std::to_string(config.saMaxTimeMs));
         }
-        if (sa.contains("start_temprature")) {
-            config.saStartTemperature = sa["start_temprature"].get<double>();
-        } else if (sa.contains("start_temperature")) {
-            config.saStartTemperature = sa["start_temperature"].get<double>();
+        if (auto value = json_opt<double>(sa, "start_temprature")) {
+            config.saStartTemperature = *value;
+        } else if (auto alias = json_opt<double>(sa, "start_temperature")) {
+            config.saStartTemperature = *alias;
         }
         if (config.saStartTemperature < 0) {
             throw std::invalid_argument(
                 "Invalid sa start temperature: " + std::to_string(config.saStartTemperature)
             );
         }
-        if (sa.contains("cooling_rate")) {
-            config.saCoolingRate = sa["cooling_rate"].get<double>();
-        }
+        if (auto value = json_opt<double>(sa, "cooling_rate")) config.saCoolingRate = *value;
         if (config.saCoolingRate < 0 || config.saCoolingRate > 1) {
             throw std::invalid_argument(
                 "Invalid sa cooling rate: " + std::to_string(config.saCoolingRate)
             );
         }
-        if (sa.contains("debug")) config.saDebug = sa["debug"].get<bool>();
+        if (auto value = json_opt<bool>(sa, "debug")) config.saDebug = *value;
     }
 
     static void apply_ga_options(DeckRecommendConfig& config, const json_view& opts) {
@@ -1395,25 +1615,58 @@ public:
             return;
         }
         const auto ga = opts["ga_options"];
-        if (ga.contains("seed")) config.gaSeed = ga["seed"].get<int>();
-        if (ga.contains("debug")) config.gaDebug = ga["debug"].get<bool>();
-        if (ga.contains("max_iter")) config.gaMaxIter = ga["max_iter"].get<int>();
-        if (ga.contains("max_no_improve_iter")) {
-            config.gaMaxIterNoImprove = ga["max_no_improve_iter"].get<int>();
+        if (auto value = json_opt<int>(ga, "seed")) config.gaSeed = *value;
+        if (auto value = json_opt<bool>(ga, "debug")) config.gaDebug = *value;
+        if (auto value = json_opt<int>(ga, "max_iter")) config.gaMaxIter = *value;
+        if (auto value = json_opt<int>(ga, "max_no_improve_iter")) {
+            config.gaMaxIterNoImprove = *value;
         }
-        if (ga.contains("pop_size")) config.gaPopSize = ga["pop_size"].get<int>();
-        if (ga.contains("parent_size")) config.gaParentSize = ga["parent_size"].get<int>();
-        if (ga.contains("elite_size")) config.gaEliteSize = ga["elite_size"].get<int>();
-        if (ga.contains("crossover_rate")) {
-            config.gaCrossoverRate = ga["crossover_rate"].get<double>();
+        if (auto value = json_opt<int>(ga, "pop_size")) config.gaPopSize = *value;
+        if (auto value = json_opt<int>(ga, "parent_size")) config.gaParentSize = *value;
+        if (auto value = json_opt<int>(ga, "elite_size")) config.gaEliteSize = *value;
+        if (auto value = json_opt<double>(ga, "crossover_rate")) config.gaCrossoverRate = *value;
+        if (auto value = json_opt<double>(ga, "base_mutation_rate")) {
+            config.gaBaseMutationRate = *value;
         }
-        if (ga.contains("base_mutation_rate")) {
-            config.gaBaseMutationRate = ga["base_mutation_rate"].get<double>();
+        if (auto value = json_opt<double>(ga, "no_improve_iter_to_mutation_rate")) {
+            config.gaNoImproveIterToMutationRate = *value;
         }
-        if (ga.contains("no_improve_iter_to_mutation_rate")) {
-            config.gaNoImproveIterToMutationRate =
-                ga["no_improve_iter_to_mutation_rate"].get<double>();
+        validate_ga_options(config);
+    }
+
+    // Same bounds as the Python/wasm bindings, plus a population cap: the GA
+    // allocates gaPopSize individuals, and parent_size 0 would make its
+    // parent pick draw from an empty range.
+    static void validate_ga_options(const DeckRecommendConfig& config) {
+        if (config.gaMaxIter < 1) {
+            throw std::invalid_argument("Invalid ga max iter: " + std::to_string(config.gaMaxIter));
         }
+        if (config.gaMaxIterNoImprove < 1) {
+            throw std::invalid_argument(
+                "Invalid ga max no improve iter: " + std::to_string(config.gaMaxIterNoImprove)
+            );
+        }
+        if (config.gaPopSize < 1 || config.gaPopSize > kMaxGaPopSize) {
+            throw std::invalid_argument("Invalid ga pop size: " + std::to_string(config.gaPopSize));
+        }
+        if (config.gaParentSize < 1 || config.gaParentSize > config.gaPopSize) {
+            throw std::invalid_argument("Invalid ga parent size: " + std::to_string(config.gaParentSize));
+        }
+        if (config.gaEliteSize < 0 || config.gaEliteSize > config.gaPopSize) {
+            throw std::invalid_argument("Invalid ga elite size: " + std::to_string(config.gaEliteSize));
+        }
+        if (config.gaCrossoverRate < 0 || config.gaCrossoverRate > 1) {
+            throw std::invalid_argument(
+                "Invalid ga crossover rate: " + std::to_string(config.gaCrossoverRate)
+            );
+        }
+        if (config.gaBaseMutationRate < 0 || config.gaBaseMutationRate > 1) {
+            throw std::invalid_argument(
+                "Invalid ga base mutation rate: " + std::to_string(config.gaBaseMutationRate)
+            );
+        }
+        // gaNoImproveIterToMutationRate only needs to be finite, which
+        // json_strict<double> already guarantees.
     }
 
     static void apply_timeout_option(
@@ -1452,7 +1705,10 @@ public:
         config.bestSkillAsLeader = json_opt<bool>(opts, "best_skill_as_leader").value_or(true);
         apply_timeout_option(config, opts, default_timeout_ms);
         apply_card_options(config, opts);
-        apply_sa_options(config, opts);
+        // Like the Python/wasm bindings, sa_options only apply to the SA search.
+        if (config.algorithm == RecommendAlgorithm::SA) {
+            apply_sa_options(config, opts);
+        }
         apply_ga_options(config, opts);
         return config;
     }
@@ -1602,6 +1858,10 @@ public:
             throw std::invalid_argument("Invalid region: " + region_str);
         }
         auto r = REGION_MAP.at(region_str);
+        std::error_code error;
+        if (!std::filesystem::is_directory(base_dir, error)) {
+            throw std::invalid_argument("Master data directory not found: " + base_dir);
+        }
         auto next_masterdata = std::make_shared<MasterData>();
         next_masterdata->loadFromFiles(base_dir);
         AutoScorePolicy policy;
@@ -1642,6 +1902,19 @@ public:
             throw std::invalid_argument("Invalid region: " + region_str);
         }
         auto r = REGION_MAP.at(region_str);
+        // Only regular files of bounded size: a device such as /dev/zero would
+        // otherwise be read until memory runs out.
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(file_path, error)) {
+            throw std::invalid_argument("Music metas file not found: " + file_path);
+        }
+        const auto file_size = std::filesystem::file_size(file_path, error);
+        if (error) {
+            throw std::invalid_argument("Music metas file is not readable: " + file_path);
+        }
+        if (file_size > kMaxMusicMetasBytes) {
+            throw std::invalid_argument(size_limit_message("music metas file", kMaxMusicMetasBytes));
+        }
         auto next_musicmetas = std::make_shared<MusicMetas>();
         next_musicmetas->loadFromFile(file_path);
         shared_region_data_store().set_musicmetas(r, std::move(next_musicmetas));
@@ -1662,7 +1935,9 @@ public:
         json_doc doc;
         try {
             userdata->path.clear();
-            doc = parse_json_bytes(userdata_str.data(), userdata_str.size(), "user data string");
+            doc = parse_json_bytes(
+                userdata_str.data(), userdata_str.size(), "user data string", kMaxUserdataBytes
+            );
         } catch (const std::exception& e) {
             throw std::runtime_error("Failed to load user data from bytes, error: " + std::string(e.what()));
         }
@@ -1813,13 +2088,15 @@ public:
         if (!forced_userdata_hash || forced_userdata_hash_len == 0) {
             throw std::invalid_argument("userdata_hash is required for batch recommend.");
         }
+        if (options_list.size() > kMaxBatchItems) {
+            throw std::invalid_argument(
+                "batch recommend accepts at most " + std::to_string(kMaxBatchItems) + " options."
+            );
+        }
 
         // Resolve the shared userdata before entering the parallel region so every
         // worker only reads the handle-local cache.
-        std::string userdata_hash(forced_userdata_hash, forced_userdata_hash_len);
-        if (!userdata_cache.count(userdata_hash)) {
-            attach_shared_userdata(userdata_hash);
-        }
+        cached_or_shared_userdata(std::string(forced_userdata_hash, forced_userdata_hash_len));
 
         std::vector<json_view> options;
         options.reserve(options_list.size());
@@ -1877,13 +2154,13 @@ public:
     std::string get_world_bloom_support_cards(const json_view& opts) {
         std::string region_str = require_string_field(opts, "region");
         Region region = resolve_region(region_str);
+        auto userdata = resolve_userdata(opts);
 
         auto masterdata = shared_region_data_store().get_masterdata(region);
         if (!masterdata) {
             throw std::invalid_argument("Master data not found for region: " + region_str);
         }
 
-        auto userdata = resolve_userdata(opts);
         int event_id = resolve_support_event_id(opts, *masterdata);
         int character_id = resolve_support_character_id(opts);
 
@@ -1941,15 +2218,40 @@ static SekaiDeckRecommendC& engine_from_handle(DeckRecommendHandle handle) {
     return handle->engine;
 }
 
-extern "C" {
-
-const char* deck_recommend_init_data_path(const char* path) {
+// No exception may cross the C boundary: every entry point funnels through
+// one of these, which turn anything thrown into an owned error string.
+template <typename Fn>
+static const char* guard_status(Fn&& fn) noexcept {
     try {
-        setStaticDataDir(std::string(path));
+        fn();
         return nullptr;
     } catch (const std::exception& e) {
         return alloc_error(e.what());
+    } catch (...) {
+        return alloc_error("unknown C++ exception");
     }
+}
+
+template <typename Fn>
+static const char* guard_result(const char** error_out, Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        if (error_out) {
+            *error_out = alloc_error(e.what());
+        }
+    } catch (...) {
+        if (error_out) {
+            *error_out = alloc_error("unknown C++ exception");
+        }
+    }
+    return nullptr;
+}
+
+extern "C" {
+
+const char* deck_recommend_init_data_path(const char* path) {
+    return guard_status([&] { setStaticDataDir(require_cstr(path, "path")); });
 }
 
 DeckRecommendHandle deck_recommend_create(void) {
@@ -1965,12 +2267,10 @@ void deck_recommend_destroy(DeckRecommendHandle handle) {
 }
 
 const char* deck_recommend_update_masterdata(DeckRecommendHandle handle, const char* base_dir, const char* region) {
-    try {
-        engine_from_handle(handle).update_masterdata(base_dir, region);
-        return nullptr;
-    } catch (const std::exception& e) {
-        return alloc_error(e.what());
-    }
+    return guard_status([&] {
+        auto& engine = engine_from_handle(handle);
+        engine.update_masterdata(require_cstr(base_dir, "base_dir"), require_cstr(region, "region"));
+    });
 }
 
 const char* deck_recommend_update_masterdata_from_json(DeckRecommendHandle handle, const char* json_map, const char* region) {
@@ -1988,8 +2288,8 @@ const char* deck_recommend_update_masterdata_from_json_n(
     size_t json_map_len,
     const char* region
 ) {
-    try {
-        auto doc = parse_json_bytes(json_map, json_map_len, "masterdata map");
+    return guard_status([&] {
+        auto doc = parse_json_bytes(json_map, json_map_len, "masterdata map", kMaxMasterdataBytes);
         json_view root = doc.root();
         if (!root.is_object()) {
             throw std::invalid_argument("masterdata JSON payload must be an object.");
@@ -2006,20 +2306,16 @@ const char* deck_recommend_update_masterdata_from_json_n(
             json_view value(yyjson_obj_iter_get_val(key));
             data[raw_key] = value.is_string() ? value.get<std::string>() : dump_json(value);
         }
-        engine_from_handle(handle).update_masterdata_from_strings(data, region);
-        return nullptr;
-    } catch (const std::exception& e) {
-        return alloc_error(e.what());
-    }
+        auto region_str = require_cstr(region, "region");
+        engine_from_handle(handle).update_masterdata_from_strings(data, region_str);
+    });
 }
 
 const char* deck_recommend_update_musicmetas(DeckRecommendHandle handle, const char* file_path, const char* region) {
-    try {
-        engine_from_handle(handle).update_musicmetas_file(file_path, region);
-        return nullptr;
-    } catch (const std::exception& e) {
-        return alloc_error(e.what());
-    }
+    return guard_status([&] {
+        auto& engine = engine_from_handle(handle);
+        engine.update_musicmetas_file(require_cstr(file_path, "file_path"), require_cstr(region, "region"));
+    });
 }
 
 const char* deck_recommend_update_musicmetas_from_string(DeckRecommendHandle handle, const char* json_str, const char* region) {
@@ -2037,7 +2333,8 @@ const char* deck_recommend_update_musicmetas_from_string_n(
     size_t json_str_len,
     const char* region
 ) {
-    try {
+    (void)handle;
+    return guard_status([&] {
         if (!region || !REGION_MAP.count(region)) {
             throw std::invalid_argument("Invalid region: " + std::string(region ? region : ""));
         }
@@ -2046,16 +2343,13 @@ const char* deck_recommend_update_musicmetas_from_string_n(
         json_doc doc;
         try {
             next_musicmetas->path.clear();
-            doc = parse_json_bytes(json_str, json_str_len, "music metas string");
+            doc = parse_json_bytes(json_str, json_str_len, "music metas string", kMaxMusicMetasBytes);
         } catch (const std::exception& e) {
             throw std::runtime_error("Failed to load music metas from string, error: " + std::string(e.what()));
         }
         next_musicmetas->loadFromJson(doc.root());
         shared_region_data_store().set_musicmetas(r, std::move(next_musicmetas));
-        return nullptr;
-    } catch (const std::exception& e) {
-        return alloc_error(e.what());
-    }
+    });
 }
 
 const char* deck_recommend_cache_userdata(DeckRecommendHandle handle, const char* userdata_json, const char** hash_out) {
@@ -2075,7 +2369,7 @@ const char* deck_recommend_cache_userdata_n(
     const char** hash_out,
     size_t* hash_len_out
 ) {
-    try {
+    return guard_status([&] {
         if (!userdata_json || userdata_json_len == 0) {
             throw std::invalid_argument("userdata_json is required.");
         }
@@ -2087,10 +2381,7 @@ const char* deck_recommend_cache_userdata_n(
         } else if (hash_len_out) {
             *hash_len_out = userdata_hash.size();
         }
-        return nullptr;
-    } catch (const std::exception& e) {
-        return alloc_error(e.what());
-    }
+    });
 }
 
 const char* deck_recommend_attach_cached_userdata(DeckRecommendHandle handle, const char* userdata_hash) {
@@ -2106,17 +2397,14 @@ const char* deck_recommend_attach_cached_userdata_n(
     const char* userdata_hash,
     size_t userdata_hash_len
 ) {
-    try {
+    return guard_status([&] {
         if (!userdata_hash || userdata_hash_len == 0) {
             throw std::invalid_argument("userdata_hash is required.");
         }
         engine_from_handle(handle).attach_cached_userdata(
             std::string_view(userdata_hash, userdata_hash_len)
         );
-        return nullptr;
-    } catch (const std::exception& e) {
-        return alloc_error(e.what());
-    }
+    });
 }
 
 const char* deck_recommend_recommend(DeckRecommendHandle handle, const char* options_json, const char** error_out) {
@@ -2136,16 +2424,11 @@ const char* deck_recommend_recommend_n(
     const char** error_out,
     size_t* result_len_out
 ) {
-    try {
+    return guard_result(error_out, [&] {
         auto doc = parse_json_bytes(options_json, options_json_len, "recommend options");
         auto result = engine_from_handle(handle).recommend(doc.root());
         return alloc_cstr(result, result_len_out);
-    } catch (const std::exception& e) {
-        if (error_out) {
-            *error_out = alloc_error(e.what());
-        }
-        return nullptr;
-    }
+    });
 }
 
 const char* deck_recommend_recommend_with_default_timeout(
@@ -2172,16 +2455,11 @@ const char* deck_recommend_recommend_with_default_timeout_n(
     const char** error_out,
     size_t* result_len_out
 ) {
-    try {
+    return guard_result(error_out, [&] {
         auto doc = parse_json_bytes(options_json, options_json_len, "recommend options");
         auto result = engine_from_handle(handle).recommend(doc.root(), default_timeout_ms);
         return alloc_cstr(result, result_len_out);
-    } catch (const std::exception& e) {
-        if (error_out) {
-            *error_out = alloc_error(e.what());
-        }
-        return nullptr;
-    }
+    });
 }
 
 const char* deck_recommend_recommend_with_context(
@@ -2218,7 +2496,7 @@ const char* deck_recommend_recommend_with_context_n(
     const char** error_out,
     size_t* result_len_out
 ) {
-    try {
+    return guard_result(error_out, [&] {
         if (forced_region_len == 0) {
             forced_region = nullptr;
         }
@@ -2231,16 +2509,11 @@ const char* deck_recommend_recommend_with_context_n(
             default_timeout_ms,
             forced_region,
             forced_userdata_hash,
-            forced_region_len,
-            forced_userdata_hash_len
+            forced_region ? forced_region_len : 0,
+            forced_userdata_hash ? forced_userdata_hash_len : 0
         );
         return alloc_cstr(result, result_len_out);
-    } catch (const std::exception& e) {
-        if (error_out) {
-            *error_out = alloc_error(e.what());
-        }
-        return nullptr;
-    }
+    });
 }
 
 const char* deck_recommend_recommend_batch_with_context_n(
@@ -2255,23 +2528,18 @@ const char* deck_recommend_recommend_batch_with_context_n(
     const char** error_out,
     size_t* result_len_out
 ) {
-    try {
+    return guard_result(error_out, [&] {
         auto doc = parse_json_bytes(options_json, options_json_len, "batch recommend options");
         auto result = engine_from_handle(handle).recommend_batch(
             doc.root(),
             default_timeout_ms,
             forced_region,
             forced_userdata_hash,
-            forced_region_len,
-            forced_userdata_hash_len
+            forced_region ? forced_region_len : 0,
+            forced_userdata_hash ? forced_userdata_hash_len : 0
         );
         return alloc_cstr(result, result_len_out);
-    } catch (const std::exception& e) {
-        if (error_out) {
-            *error_out = alloc_error(e.what());
-        }
-        return nullptr;
-    }
+    });
 }
 
 const char* deck_recommend_calculate(DeckRecommendHandle handle, const char* options_json, const char** error_out) {
@@ -2291,16 +2559,11 @@ const char* deck_recommend_calculate_n(
     const char** error_out,
     size_t* result_len_out
 ) {
-    try {
+    return guard_result(error_out, [&] {
         auto doc = parse_json_bytes(options_json, options_json_len, "calculate options");
         auto result = engine_from_handle(handle).calculate(doc.root());
         return alloc_cstr(result, result_len_out);
-    } catch (const std::exception& e) {
-        if (error_out) {
-            *error_out = alloc_error(e.what());
-        }
-        return nullptr;
-    }
+    });
 }
 
 const char* deck_recommend_get_world_bloom_support_cards(DeckRecommendHandle handle, const char* options_json, const char** error_out) {
@@ -2320,19 +2583,25 @@ const char* deck_recommend_get_world_bloom_support_cards_n(
     const char** error_out,
     size_t* result_len_out
 ) {
-    try {
+    return guard_result(error_out, [&] {
         auto doc = parse_json_bytes(options_json, options_json_len, "world bloom support options");
         auto result = engine_from_handle(handle).get_world_bloom_support_cards(doc.root());
         return alloc_cstr(result, result_len_out);
-    } catch (const std::exception& e) {
-        if (error_out) {
-            *error_out = alloc_error(e.what());
-        }
-        return nullptr;
-    }
+    });
+}
+
+int deck_recommend_assertions_enabled(void) {
+#ifdef NDEBUG
+    return 0;
+#else
+    return 1;
+#endif
 }
 
 void deck_recommend_free_string(const char* str) {
+    if (str == kOutOfMemoryError) {
+        return;
+    }
     std::unique_ptr<const char[]> owned_string(str);
 }
 

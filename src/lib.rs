@@ -1,3 +1,4 @@
+pub mod admin_auth;
 pub mod bridge;
 pub mod content_encoding;
 pub mod error;

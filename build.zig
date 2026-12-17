@@ -52,9 +52,11 @@ pub fn build(b: *std.Build) void {
         root_module.addSystemIncludePath(.{ .cwd_relative = include_path });
     }
 
+    // NDEBUG is explicit rather than left to the optimize mode, matching build.rs.
     const cpp_flags = &[_][]const u8{
         "-std=c++20",
         "-O2",
+        "-DNDEBUG",
         "-fno-sanitize=all",
     };
 
@@ -69,6 +71,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{"yyjson.c"},
         .flags = &[_][]const u8{
             "-O2",
+            "-DNDEBUG",
             "-fno-sanitize=all",
         },
     });

@@ -119,8 +119,6 @@ pub struct DeckRecommendOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub userdata_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_data_file_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_data_str: Option<String>,
     pub live_type: String,
     pub music_id: i32,
@@ -232,8 +230,6 @@ pub struct WorldBloomSupportOptions {
     pub region: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub userdata_hash: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_data_file_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_data_str: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -98,7 +98,7 @@ fn base_options(userdata_hash: &str) -> Value {
         "forced_leader_character_id": 1,
         "skill_reference_choose_strategy": "max",
         "skill_order_choose_strategy": "specific",
-        "specific_skill_order": [1, 2, 3, 4, 5],
+        "specific_skill_order": [0, 1, 2, 3, 4],
         "keep_after_training_state": true,
         "multi_unit_bonus_evaluation": "force_on",
         "multi_live_teammate_score_up": 100,
@@ -208,7 +208,7 @@ fn bridge_validates_recommendation_options_and_shared_caches() {
     );
     engine
         .update_musicmetas_from_string(
-            r#"[{"music_id":1,"difficulty":"master","music_time":120.0}]"#,
+            r#"[{"music_id":1,"difficulty":"master","music_time":120.0,"skill_score_solo":[0,0,0,0,0,0],"skill_score_auto":[0,0,0,0,0,0],"skill_score_multi":[0,0,0,0,0,0]}]"#,
             "jp",
         )
         .unwrap();
@@ -474,6 +474,114 @@ fn bridge_validates_recommendation_options_and_shared_caches() {
         expect_recommend_error(&second_engine, options, expected);
     }
 
+    // Options that would read a server-side file are refused before any I/O.
+    for userdata_path in [json!("/etc/passwd"), json!(null)] {
+        expect_recommend_error(
+            &second_engine,
+            changed(base.clone(), "user_data_file_path", userdata_path.clone()),
+            "user_data_file_path is not supported",
+        );
+        let error = second_engine
+            .get_world_bloom_support_cards_raw(
+                &sonic_rs::to_string(&json!({
+                    "region": "jp",
+                    "user_data_file_path": userdata_path,
+                    "event_id": 0,
+                    "world_bloom_character_id": 21
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("user_data_file_path is not supported"),
+            "{error}"
+        );
+    }
+
+    // Numeric options that would reach undefined behaviour or unbounded
+    // allocation in the engine, and values of the wrong JSON type.
+    for (key, value, expected) in [
+        ("limit", json!(1001), "Invalid limit"),
+        ("limit", json!(4_294_967_297_i64), "limit is out of range"),
+        ("limit", json!("1"), "limit must be an integer"),
+        ("member", json!(4_294_967_298_i64), "member is out of range"),
+        ("member", json!(6), "Invalid member count"),
+        (
+            "target_bonus_list",
+            json!([1_073_741_824]),
+            "Invalid target bonus",
+        ),
+        (
+            "multi_live_teammate_score_up",
+            json!(1001),
+            "Invalid multi live teammate score up",
+        ),
+        (
+            "multi_live_teammate_power",
+            json!(-1),
+            "Invalid multi live teammate power",
+        ),
+        (
+            "specific_skill_order",
+            json!([0, 1, 2, 3, 5]),
+            "Invalid specific skill order index",
+        ),
+        (
+            "specific_skill_order",
+            json!([0, 1]),
+            "size must equal to member count",
+        ),
+        (
+            "filter_other_unit",
+            json!(1),
+            "filter_other_unit must be a boolean",
+        ),
+        ("event_id", json!("1"), "event_id must be an integer"),
+    ] {
+        expect_recommend_error(&second_engine, changed(base.clone(), key, value), expected);
+    }
+    for (ga_options, expected) in [
+        (json!({"parent_size": 0}), "Invalid ga parent size"),
+        (
+            json!({"pop_size": 4, "parent_size": 5}),
+            "Invalid ga parent size",
+        ),
+        (json!({"pop_size": 0}), "Invalid ga pop size"),
+        (json!({"pop_size": 2_000_000_000}), "Invalid ga pop size"),
+        (json!({"elite_size": -1}), "Invalid ga elite size"),
+        (json!({"max_iter": 0}), "Invalid ga max iter"),
+        (json!({"crossover_rate": 2}), "Invalid ga crossover rate"),
+        (
+            json!({"base_mutation_rate": -1}),
+            "Invalid ga base mutation rate",
+        ),
+    ] {
+        expect_recommend_error(
+            &second_engine,
+            changed(base.clone(), "ga_options", ga_options),
+            expected,
+        );
+    }
+    let mut oversized_batch = Vec::new();
+    oversized_batch.resize(257, json!({}));
+    assert!(
+        second_engine
+            .recommend_batch_raw_with_context(
+                &sonic_rs::to_string(&oversized_batch).unwrap(),
+                "jp",
+                &active_hash,
+                None
+            )
+            .unwrap_err()
+            .contains("at most 256")
+    );
+    // sa_options only apply when the SA search runs (binding parity).
+    if let Err(error) = call_recommend(
+        &second_engine,
+        &changed(base.clone(), "sa_options", json!({"run_num": 0})),
+    ) {
+        assert!(!error.contains("Invalid sa"), "{error}");
+    }
     for (sa_options, expected) in [
         (json!({"run_num": 0}), "Invalid sa run count"),
         (json!({"max_iter": 0}), "Invalid sa max iter"),
@@ -490,7 +598,11 @@ fn bridge_validates_recommendation_options_and_shared_caches() {
     ] {
         expect_recommend_error(
             &second_engine,
-            changed(base.clone(), "sa_options", sa_options),
+            changed(
+                changed(base.clone(), "algorithm", json!("sa")),
+                "sa_options",
+                sa_options,
+            ),
             expected,
         );
     }
@@ -654,4 +766,35 @@ fn memory_event_option_survives_http_model_serialization() {
     let decoded: Value = sonic_rs::from_str(&encoded).unwrap();
     assert_eq!(decoded["event_me_unit"], json!("street"));
     assert!(decoded["event_id"].is_null());
+}
+
+#[test]
+fn request_strings_with_nul_bytes_are_errors_not_panics() {
+    let engine = DeckRecommend::new().unwrap();
+    assert!(
+        engine
+            .update_musicmetas_from_string("[]", "jp\0")
+            .unwrap_err()
+            .contains("NUL")
+    );
+    assert!(
+        engine
+            .update_masterdata_from_json(&HashMap::new(), "jp\0")
+            .unwrap_err()
+            .contains("NUL")
+    );
+    assert!(
+        engine
+            .update_musicmetas("/tmp\0/x", "jp")
+            .unwrap_err()
+            .contains("NUL")
+    );
+}
+
+#[test]
+fn engine_is_built_with_the_intended_assert_setting() {
+    // Release builds define NDEBUG: a failed engine assert must not abort the
+    // service. Only the gcov coverage build keeps assertions.
+    let expected = env!("DECK_CPP_ASSERTIONS_EXPECTED") == "1";
+    assert_eq!(ffi::assertions_enabled(), expected);
 }

@@ -162,3 +162,134 @@ fn collect_json_file_signatures(
 
     Ok(())
 }
+
+/// Built-in directories the masterdata/music metas resolvers already search.
+const BUILT_IN_DATA_ROOTS: &[&str] = &["/data", "/masterdata", "/app/data"];
+
+/// Environment variables naming directories (or, for the per-region music
+/// metas variables, single files) this process is configured to read.
+const DATA_ROOT_ENV_VARS: &[&str] = &[
+    "DECK_MASTERDATA_DIR",
+    "DECK_MASTERDATA_BASE_DIR",
+    "DECK_MUSICMETAS_DIR",
+    "DECK_MUSICMETAS_BASE_DIR",
+];
+
+/// Paths a request to the directory/file admin endpoints may point into: the
+/// configured data locations plus the built-in fallbacks. Everything else on
+/// the filesystem is out of reach of network input.
+pub fn trusted_data_roots_from_env() -> Vec<PathBuf> {
+    let mut candidates: Vec<String> = DATA_ROOT_ENV_VARS
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .collect();
+    candidates.extend(
+        std::env::vars()
+            .filter(|(name, _)| name.starts_with("DECK_MUSICMETAS_FILE_"))
+            .map(|(_, value)| value),
+    );
+    candidates.extend(BUILT_IN_DATA_ROOTS.iter().map(|root| (*root).to_owned()));
+    canonical_roots(candidates.iter().map(String::as_str))
+}
+
+/// Canonicalise roots, dropping ones that do not exist.
+pub fn canonical_roots<'a>(roots: impl IntoIterator<Item = &'a str>) -> Vec<PathBuf> {
+    let mut canonical = Vec::new();
+    for root in roots {
+        let root = root.trim();
+        if root.is_empty() {
+            continue;
+        }
+        let Ok(path) = fs::canonicalize(root) else {
+            continue;
+        };
+        if !canonical.contains(&path) {
+            canonical.push(path);
+        }
+    }
+    canonical
+}
+
+/// Resolve `path` (symlinks and `..` included) and accept it only inside one
+/// of `roots`. A missing path and a path outside the roots get the same error
+/// so the endpoint does not reveal what exists elsewhere.
+pub fn confine_to_roots(path: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    const REFUSED: &str = "path is not inside a data directory configured for this service (DECK_MASTERDATA_DIR, DECK_MUSICMETAS_DIR, ...)";
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(REFUSED.to_owned());
+    }
+    let canonical = fs::canonicalize(trimmed).map_err(|_| REFUSED.to_owned())?;
+    if roots.iter().any(|root| canonical.starts_with(root)) {
+        Ok(canonical)
+    } else {
+        Err(REFUSED.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confine_to_roots_accepts_only_paths_inside_roots() {
+        let base = std::env::temp_dir().join(format!("deck-roots-{}", std::process::id()));
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        fs::create_dir_all(allowed.join("jp")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(allowed.join("jp/music_metas.json"), "[]").unwrap();
+        fs::write(outside.join("secret.json"), "{}").unwrap();
+
+        let roots = canonical_roots([allowed.to_str().unwrap(), "/definitely/missing/root"]);
+        assert_eq!(roots.len(), 1, "missing roots are dropped");
+
+        let inside = confine_to_roots(
+            allowed.join("jp/music_metas.json").to_str().unwrap(),
+            &roots,
+        )
+        .unwrap();
+        assert!(inside.ends_with("jp/music_metas.json"));
+        assert!(confine_to_roots(allowed.to_str().unwrap(), &roots).is_ok());
+
+        let traversal = allowed.join("../outside/secret.json");
+        for refused in [
+            outside.join("secret.json").to_str().unwrap().to_owned(),
+            traversal.to_str().unwrap().to_owned(),
+            "/etc/passwd".to_owned(),
+            "/dev/zero".to_owned(),
+            allowed.join("missing.json").to_str().unwrap().to_owned(),
+            String::new(),
+        ] {
+            let err = confine_to_roots(&refused, &roots).unwrap_err();
+            assert!(
+                err.contains("not inside a data directory"),
+                "{refused}: {err}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = allowed.join("escape");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                confine_to_roots(link.join("secret.json").to_str().unwrap(), &roots).is_err(),
+                "a symlink out of the root is resolved before the check"
+            );
+        }
+
+        // A root that is a single file admits that file only.
+        let file_root = canonical_roots([allowed.join("jp/music_metas.json").to_str().unwrap()]);
+        assert!(
+            confine_to_roots(
+                allowed.join("jp/music_metas.json").to_str().unwrap(),
+                &file_root
+            )
+            .is_ok()
+        );
+        assert!(confine_to_roots(allowed.join("jp").to_str().unwrap(), &file_root).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

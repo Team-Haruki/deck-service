@@ -11,12 +11,12 @@ use axum::http::{
     header::{CONTENT_TYPE, LINK},
 };
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Deserializer};
 use sonic_rs::{LazyValue, json};
 
 use crate::error::AppError;
-use crate::masterdata::resolve_masterdata_base_dir;
+use crate::masterdata::{confine_to_roots, resolve_masterdata_base_dir};
 use crate::masterdata_audit::audit_masterdata;
 use crate::models::{
     BatchRecommendResponseItem, CacheUserdataResponse, CalculateOptions, MasterdataStateResponse,
@@ -30,6 +30,44 @@ use crate::state::{AppState, EngineLease, UserdataInvalidation, invalidate_userd
 /// Successor of the deprecated directory endpoint `POST /update/masterdata`.
 const MASTERDATA_REGISTRY_ENDPOINT: &str = "/update/masterdata/registry";
 const DEPRECATION_HEADER: &str = "deprecation";
+
+/// Batch `/recommend` items per request; the C++ bridge enforces the same cap.
+pub const MAX_BATCH_ITEMS: usize = 256;
+
+/// Prefix of the bridge error for a userdata hash it no longer holds.
+const USERDATA_MISS_ERROR: &str = "User data not found for userdata_hash";
+
+/// `true` when the field is present at all, `null` included.
+#[derive(Debug, Default)]
+struct Present(bool);
+
+impl<'de> Deserialize<'de> for Present {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        IgnoredAny::deserialize(deserializer)?;
+        Ok(Present(true))
+    }
+}
+
+/// Option fields that would make the engine read a server-side file.
+#[derive(Debug, Deserialize)]
+struct ServerPathFields {
+    #[serde(default)]
+    user_data_file_path: Present,
+}
+
+/// Network requests must not choose files to read. Options are forwarded to
+/// the C++ bridge as raw JSON, so the check runs on the body itself (the
+/// bridge refuses the field as well).
+fn reject_server_path_fields(body: &[u8]) -> Result<(), AppError> {
+    let fields: ServerPathFields = sonic_rs::from_slice(body)
+        .map_err(|e| AppError::BadRequest(format!("invalid request payload: {e}")))?;
+    if fields.user_data_file_path.0 {
+        return Err(AppError::BadRequest(
+            "user_data_file_path is not accepted; upload user data with /cache_userdata and pass userdata_hash, or send user_data_str".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// JSON response for a deprecated endpoint: same status and body shape, plus
 /// `Deprecation: true` and `Link: <successor>; rel="successor-version"`.
@@ -112,6 +150,7 @@ pub async fn calculate(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Result<Json<sonic_rs::Value>, AppError> {
+    reject_server_path_fields(&body)?;
     let options = parse_json_body::<CalculateOptions>(&body, "calculate")?;
     calculate_with_options(state, options, "calculate").await
 }
@@ -122,6 +161,7 @@ pub async fn world_bloom_support_cards(
 ) -> Result<Json<sonic_rs::Value>, AppError> {
     let op_id = state.next_op_id();
     let request_started = Instant::now();
+    reject_server_path_fields(&body)?;
     let options = parse_json_body::<WorldBloomSupportOptions>(&body, "world bloom support cards")?;
     let userdata_hash = normalize_userdata_hash(options.userdata_hash.as_deref());
     let userdata_payload =
@@ -145,12 +185,12 @@ pub async fn world_bloom_support_cards(
             op_id,
             "world_bloom_support_cards",
             |engine| {
-                if let (Some(userdata_hash), Some(userdata_payload)) =
-                    (userdata_hash.as_deref(), userdata_payload.as_deref())
-                {
-                    ensure_userdata_hash(engine, userdata_hash, userdata_payload)?;
-                }
-                engine.get_world_bloom_support_cards_value(&options)
+                with_userdata(
+                    engine,
+                    userdata_hash.as_deref(),
+                    userdata_payload.as_deref(),
+                    |engine| engine.get_world_bloom_support_cards_value(&options),
+                )
             },
         )
     })?;
@@ -203,7 +243,28 @@ pub async fn update_masterdata(
         "Deprecated endpoint POST /update/masterdata (base_dir) called; use POST /update/masterdata/registry — removed in the release after the registry fetcher ships"
     );
     let request_started = Instant::now();
-    let resolved_base_dir = resolve_masterdata_base_dir(&req.base_dir, &req.region);
+    // The directory comes from the network: only configured data directories
+    // may be read. A requested directory outside them is ignored rather than
+    // refused, so the region-aware resolution falls back to this node's own
+    // directories (`/data/<region>`, ...) as it always did when the caller's
+    // path does not exist here; Haruki Cloud sends its own masterdata path.
+    let requested_base_dir = if req.base_dir.trim().is_empty()
+        || confine_to_roots(&req.base_dir, &state.trusted_data_roots).is_ok()
+    {
+        req.base_dir.as_str()
+    } else {
+        tracing::info!(
+            op_id,
+            requested_base_dir = %req.base_dir,
+            "Requested masterdata directory is not a configured data directory; using this node's own"
+        );
+        ""
+    };
+    let resolved_base_dir = resolve_masterdata_base_dir(requested_base_dir, &req.region);
+    let resolved_base_dir = confine_to_roots(&resolved_base_dir, &state.trusted_data_roots)
+        .map_err(AppError::BadRequest)?
+        .to_string_lossy()
+        .into_owned();
     tracing::info!(
         op_id,
         op = "update_masterdata",
@@ -425,6 +486,12 @@ pub async fn update_musicmetas(
         file_path = %req.file_path,
         "Request accepted"
     );
+    // The file comes from the network: only configured data locations may be
+    // read (the bridge additionally requires a bounded regular file).
+    let file_path = confine_to_roots(&req.file_path, &state.trusted_data_roots)
+        .map_err(AppError::BadRequest)?
+        .to_string_lossy()
+        .into_owned();
     tokio::task::block_in_place(|| {
         run_engine_exclusive_op(
             state.as_ref(),
@@ -432,7 +499,7 @@ pub async fn update_musicmetas(
             "update_musicmetas",
             UserdataInvalidation::Region(&req.region),
             |engine| {
-                engine.update_musicmetas(&req.file_path, &req.region)?;
+                engine.update_musicmetas(&file_path, &req.region)?;
                 // Under the exclusive pool lock, like the registry refresh, so
                 // the engine and the recorded digest/etag change together.
                 record_pushed_music_metas(state.as_ref(), &req.region, None);
@@ -550,6 +617,7 @@ async fn recommend_legacy(
         .map_err(|_| AppError::BadRequest("recommend payload must be valid UTF-8 JSON".into()))?;
     let meta: RecommendRequestMeta = sonic_rs::from_slice(body.as_ref())
         .map_err(|e| AppError::BadRequest(format!("invalid recommend payload: {e}")))?;
+    reject_server_path_fields(body.as_ref())?;
     let userdata_hash = normalize_userdata_hash(meta.userdata_hash.as_deref());
     let userdata_payload =
         resolve_userdata_payload(state.as_ref(), userdata_hash.as_deref(), &meta.region)?;
@@ -571,12 +639,14 @@ async fn recommend_legacy(
 
     let result = tokio::task::block_in_place(|| {
         run_engine_op(state.as_ref(), op_id, "recommend_legacy", |engine| {
-            if let (Some(userdata_hash), Some(userdata_payload)) =
-                (userdata_hash.as_deref(), userdata_payload.as_deref())
-            {
-                ensure_userdata_hash(engine, userdata_hash, userdata_payload)?;
-            }
-            engine.recommend_raw_with_default_timeout(options_json, default_timeout_ms)
+            with_userdata(
+                engine,
+                userdata_hash.as_deref(),
+                userdata_payload.as_deref(),
+                |engine| {
+                    engine.recommend_raw_with_default_timeout(options_json, default_timeout_ms)
+                },
+            )
         })
     })
     .map_err(classify_recommend_error)?;
@@ -626,8 +696,16 @@ async fn recommend_batch(
             "batch_options must contain at least one recommend option".into(),
         ));
     }
+    if req.batch_options.len() > MAX_BATCH_ITEMS {
+        return Err(AppError::BadRequest(format!(
+            "batch_options accepts at most {MAX_BATCH_ITEMS} recommend options"
+        )));
+    }
     if req.userdata_hash.trim().is_empty() {
         return Err(AppError::BadRequest("userdata_hash is required".into()));
+    }
+    for option in &req.batch_options {
+        reject_server_path_fields(option.as_raw_str().as_bytes())?;
     }
 
     tracing::info!(
@@ -707,12 +785,18 @@ fn recommend_batch_native(
     options_json.push(']');
 
     let stats = run_engine_op_with_stats(state, op_id, "recommend_batch_native", |engine| {
-        ensure_userdata_hash(engine, userdata_hash, userdata_payload)?;
-        engine.recommend_batch_raw_with_context(
-            &options_json,
-            region,
-            userdata_hash,
-            default_timeout_ms,
+        with_userdata(
+            engine,
+            Some(userdata_hash),
+            Some(userdata_payload),
+            |engine| {
+                engine.recommend_batch_raw_with_context(
+                    &options_json,
+                    region,
+                    userdata_hash,
+                    default_timeout_ms,
+                )
+            },
         )
     })?;
     tracing::info!(
@@ -852,12 +936,18 @@ fn process_batch_recommend_item(
     );
 
     match run_engine_op_with_stats(state, op_id, "recommend_batch_item", |engine| {
-        ensure_userdata_hash(engine, userdata_hash, userdata_payload)?;
-        engine.recommend_raw_with_context(
-            option_json,
-            Some(region),
+        with_userdata(
+            engine,
             Some(userdata_hash),
-            default_timeout_ms,
+            Some(userdata_payload),
+            |engine| {
+                engine.recommend_raw_with_context(
+                    option_json,
+                    Some(region),
+                    Some(userdata_hash),
+                    default_timeout_ms,
+                )
+            },
         )
     }) {
         Ok(stats) => {
@@ -1201,6 +1291,34 @@ fn ensure_userdata_hash(
     Ok(())
 }
 
+/// Run `op` with the cached userdata loaded on this engine. The C++ caches
+/// are bounded by bytes as well as entry count, so they can drop a hash this
+/// slot still tracks; on that miss the payload is replayed and `op` retried
+/// once.
+fn with_userdata<T>(
+    engine: &mut EngineLease<'_>,
+    userdata_hash: Option<&str>,
+    userdata_payload: Option<&str>,
+    mut op: impl FnMut(&mut EngineLease<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let (Some(userdata_hash), Some(userdata_payload)) = (userdata_hash, userdata_payload) else {
+        return op(engine);
+    };
+    ensure_userdata_hash(engine, userdata_hash, userdata_payload)?;
+    match op(engine) {
+        Err(err) if err.contains(USERDATA_MISS_ERROR) => {
+            tracing::debug!(
+                hash_prefix = %truncate_head(userdata_hash, 8),
+                "Engine no longer held tracked userdata; replaying payload"
+            );
+            engine.forget_userdata_hash(userdata_hash);
+            ensure_userdata_hash(engine, userdata_hash, userdata_payload)?;
+            op(engine)
+        }
+        result => result,
+    }
+}
+
 fn run_engine_op<T, F>(
     state: &AppState,
     op_id: u64,
@@ -1478,6 +1596,27 @@ mod tests {
         assert!(response.contains(r#""alg":"ga""#));
         assert!(response.contains(r#""error":"invalid option""#));
         assert!(response.contains(r#""wait_time":0.01"#));
+    }
+
+    #[test]
+    fn server_path_fields_are_rejected_even_when_null() {
+        for body in [
+            r#"{"user_data_file_path":"/etc/passwd"}"#,
+            r#"{"user_data_file_path":null}"#,
+            r#"{"user_data_file_path":{"nested":[1]}}"#,
+        ] {
+            assert!(
+                matches!(super::reject_server_path_fields(body.as_bytes()), Err(AppError::BadRequest(msg)) if msg.contains("user_data_file_path")),
+                "{body}"
+            );
+        }
+        for body in [r#"{}"#, r#"{"user_data_str":"{}","userdata_hash":"x"}"#] {
+            assert!(
+                super::reject_server_path_fields(body.as_bytes()).is_ok(),
+                "{body}"
+            );
+        }
+        assert!(super::reject_server_path_fields(b"[").is_err());
     }
 
     #[test]

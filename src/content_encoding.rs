@@ -26,8 +26,26 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sonic_rs::json;
 
-/// Limit for an identity body and for a decoded zstd body.
+/// Limit for an identity body and for a decoded zstd body on
+/// `POST /update/masterdata/json`, which carries whole master data snapshots.
 pub const MAX_BODY_BYTES: usize = 1000 * 1024 * 1024;
+
+/// Limit for every other route. The largest legitimate bodies are an inline
+/// `user_data_str` in `/recommend` (user data is capped at 32 MiB and JSON
+/// escaping at most doubles it) and the zstd frames of `/cache_userdata` and
+/// batch `/recommend` (decoded to at most 64 MiB); real user suites are ~20 MB.
+pub const MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+const MASTERDATA_PUSH_PATH: &str = "/update/masterdata/json";
+
+/// Byte limit for a request to `path`, matching the router's `DefaultBodyLimit`.
+pub fn body_limit_for_path(path: &str) -> usize {
+    if path == MASTERDATA_PUSH_PATH {
+        MAX_BODY_BYTES
+    } else {
+        MAX_REQUEST_BODY_BYTES
+    }
+}
 
 /// Responses smaller than this are sent as they are.
 pub const MIN_COMPRESS_BYTES: usize = 1024;
@@ -36,7 +54,8 @@ const ZSTD: &str = "zstd";
 
 /// Axum middleware applying the negotiation above.
 pub async fn zstd_content_encoding(request: Request, next: Next) -> Response {
-    zstd_content_encoding_with_limit(request, next, MAX_BODY_BYTES).await
+    let limit = body_limit_for_path(request.uri().path());
+    zstd_content_encoding_with_limit(request, next, limit).await
 }
 
 pub(crate) async fn zstd_content_encoding_with_limit(
@@ -436,5 +455,27 @@ mod tests {
         assert!(accepts_zstd(&headers));
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd;q=0"));
         assert!(!accepts_zstd(&headers));
+    }
+
+    #[test]
+    fn only_the_masterdata_push_gets_the_large_body_limit() {
+        assert_eq!(
+            body_limit_for_path("/update/masterdata/json"),
+            MAX_BODY_BYTES
+        );
+        for path in [
+            "/recommend",
+            "/calculate",
+            "/cache_userdata",
+            "/world_bloom/support_cards",
+            "/update/musicmetas/string",
+            "/update/masterdata/json/extra",
+        ] {
+            assert_eq!(body_limit_for_path(path), MAX_REQUEST_BODY_BYTES, "{path}");
+        }
+        // Inline user data (32 MiB cap) still fits after worst-case escaping.
+        const _: () = assert!(
+            MAX_REQUEST_BODY_BYTES >= 2 * crate::userdata_cache::MAX_PAYLOAD_BYTES + (1 << 20)
+        );
     }
 }

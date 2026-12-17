@@ -212,7 +212,7 @@ void test_configuration_helpers() {
         "fixed_characters":[1,2],
         "forcedLeaderCharacterId":3,
         "skill_reference_choose_strategy":"min",
-        "skill_order_choose_strategy":"min",
+        "skill_order_choose_strategy":"specific",
         "specific_skill_order":[4,3,2,1,0],
         "multi_live_teammate_score_up":100,
         "multi_live_teammate_power":200000,
@@ -312,6 +312,9 @@ void test_configuration_helpers() {
         auto algorithm = parse(std::string("{\"algorithm\":\"") + name + "\"}");
         SekaiDeckRecommendC::apply_algorithm_options(config, algorithm.root(), false);
     }
+    auto xbb = parse(R"({"algorithm":"xbb"})");
+    SekaiDeckRecommendC::apply_algorithm_options(config, xbb.root(), false);
+    assert(config.algorithm == RecommendAlgorithm::XBB);
 
     for (const auto& name : {"average", "max", "min"}) {
         auto strategy = parse(
@@ -601,16 +604,31 @@ void test_userdata_and_calculation_paths() {
         "Failed to load user data from bytes"
     );
 
+    // Inline user data is used for the call only, never cached.
+    assert(bridge.userdata_cache.size() == 0);
+
+    // A readable file named by the options is still refused: options come
+    // from the network and must not select server-side files.
     const char* userdata_path = "/tmp/deck-service-userdata-unit.json";
     {
         std::ofstream userdata_file(userdata_path);
         userdata_file << minimal_userdata();
     }
-    auto userdata_file = parse(
-        std::string(R"({"user_data_file_path":")") + userdata_path + R"("})"
-    );
-    auto loaded_userdata = bridge.resolve_userdata(userdata_file.root());
-    assert(loaded_userdata->path == userdata_path);
+    for (const auto& options : {
+        std::string(R"({"user_data_file_path":")") + userdata_path + R"("})",
+        std::string(R"({"userdata_hash":"x","user_data_file_path":")") + userdata_path + R"("})",
+        std::string(R"({"user_data_file_path":null})"),
+    }) {
+        auto userdata_file = parse(options);
+        expect_error(
+            [&] { bridge.resolve_userdata(userdata_file.root()); },
+            "user_data_file_path is not supported"
+        );
+        expect_error(
+            [&] { bridge.resolve_userdata(userdata_file.root(), "forced", 6); },
+            "user_data_file_path is not supported"
+        );
+    }
     assert(std::remove(userdata_path) == 0);
 
     auto invalid_region = parse(R"({"region":"invalid"})");
@@ -770,6 +788,247 @@ void test_legacy_update_entry_points() {
     );
 }
 
+
+DeckRecommendConfig sized_config(int member = 5) {
+    DeckRecommendConfig config{};
+    config.member = member;
+    return config;
+}
+
+void test_strict_option_types() {
+    auto doc = parse(R"({
+        "string":"1","real":1.5,"big":4294967306,"negative_big":-4294967306,
+        "bool_int":1,"int":7,"uint_max":2147483647,"ints":[1,"2"],"not_array":3
+    })");
+    auto root = doc.root();
+    expect_error([&] { json_opt<int>(root, "string"); }, "string must be an integer");
+    expect_error([&] { json_opt<int>(root, "real"); }, "real must be an integer");
+    expect_error([&] { json_opt<int>(root, "big"); }, "big is out of range");
+    expect_error([&] { json_opt<int>(root, "negative_big"); }, "negative_big is out of range");
+    expect_error([&] { json_opt<bool>(root, "bool_int"); }, "bool_int must be a boolean");
+    expect_error([&] { json_opt<std::string>(root, "int"); }, "int must be a string");
+    expect_error([&] { json_opt<double>(root, "string"); }, "string must be a number");
+    expect_error([&] { json_opt<std::vector<int>>(root, "ints"); }, "ints entries must be an integer");
+    expect_error([&] { json_opt<std::vector<int>>(root, "not_array"); }, "not_array must be an array");
+    assert(json_opt<int>(root, "uint_max") == std::numeric_limits<int>::max());
+    assert(json_opt<double>(root, "int") == 7.0);
+
+    // A truncated 64-bit value must not slip through as a valid small limit.
+    MusicMeta meta{};
+    meta.music_id = 1;
+    meta.difficulty = mapEnum(EnumMap::musicDifficulty, "master");
+    auto musicmetas = std::make_shared<MusicMetas>();
+    musicmetas->metas.push_back(meta);
+    DataProvider provider{Region::JP, std::make_shared<MasterData>(), std::make_shared<UserData>(), musicmetas};
+    for (const auto& [extra, expected] : {
+        std::pair{R"("limit":4294967306)", "limit is out of range"},
+        std::pair{R"("limit":"10")", "limit must be an integer"},
+        std::pair{R"("limit":1001)", "Invalid limit"},
+        std::pair{R"("member":4294967298)", "member is out of range"},
+        std::pair{R"("member":6)", "Invalid member count"},
+    }) {
+        auto options = parse(
+            std::string(R"({"music_id":1,"music_diff":"master",)") + extra + "}"
+        );
+        DeckRecommendConfig config{};
+        expect_error(
+            [&] { SekaiDeckRecommendC::apply_music_and_size_options(config, options.root(), provider); },
+            expected
+        );
+    }
+
+    auto card_config = parse(R"({"rarity_1_config":{"level":"20"}})");
+    DeckRecommendConfig config{};
+    expect_error(
+        [&] { SekaiDeckRecommendC::apply_card_options(config, card_config.root()); },
+        "level must be an integer"
+    );
+    for (const auto& [options, expected] : {
+        std::pair{R"({"single_card_configs":[1]})", "entries must be objects"},
+        std::pair{R"({"single_card_configs":[{"level":1}]})", "require card_id"},
+        std::pair{R"({"single_card_configs":[{"card_id":"1"}]})", "card_id must be an integer"},
+    }) {
+        auto doc_options = parse(options);
+        expect_error(
+            [&] { SekaiDeckRecommendC::apply_card_options(config, doc_options.root()); },
+            expected
+        );
+    }
+}
+
+void test_numeric_option_bounds() {
+    for (const auto& [ga, expected] : {
+        std::pair{R"({"parent_size":0})", "Invalid ga parent size"},
+        std::pair{R"({"parent_size":-1})", "Invalid ga parent size"},
+        std::pair{R"({"pop_size":10,"parent_size":11})", "Invalid ga parent size"},
+        std::pair{R"({"pop_size":0})", "Invalid ga pop size"},
+        std::pair{R"({"pop_size":100001})", "Invalid ga pop size"},
+        std::pair{R"({"elite_size":-1})", "Invalid ga elite size"},
+        std::pair{R"({"pop_size":10,"parent_size":5,"elite_size":11})", "Invalid ga elite size"},
+        std::pair{R"({"max_iter":0})", "Invalid ga max iter"},
+        std::pair{R"({"max_no_improve_iter":0})", "Invalid ga max no improve iter"},
+        std::pair{R"({"crossover_rate":1.5})", "Invalid ga crossover rate"},
+        std::pair{R"({"base_mutation_rate":-0.1})", "Invalid ga base mutation rate"},
+        std::pair{R"({"pop_size":"10"})", "pop_size must be an integer"},
+    }) {
+        auto options = parse(std::string(R"({"ga_options":)") + ga + "}");
+        DeckRecommendConfig config{};
+        expect_error([&] { SekaiDeckRecommendC::apply_ga_options(config, options.root()); }, expected);
+    }
+    auto valid_ga = parse(R"({"ga_options":{"pop_size":1,"parent_size":1,"elite_size":1,"seed":null}})");
+    DeckRecommendConfig ga_config{};
+    SekaiDeckRecommendC::apply_ga_options(ga_config, valid_ga.root());
+    assert(ga_config.gaParentSize == 1);
+    assert(ga_config.gaSeed == DeckRecommendConfig{}.gaSeed);
+
+    auto sa_type = parse(R"({"sa_options":{"run_num":"2"}})");
+    DeckRecommendConfig sa_config{};
+    expect_error([&] { SekaiDeckRecommendC::apply_sa_options(sa_config, sa_type.root()); }, "run_num must be an integer");
+
+    for (const auto& [options, expected] : {
+        std::pair{R"({"skill_order_choose_strategy":"specific"})", "specific_skill_order is required"},
+        std::pair{R"({"skill_order_choose_strategy":"specific","specific_skill_order":[0,1,2]})", "size must equal"},
+        std::pair{R"({"skill_order_choose_strategy":"specific","specific_skill_order":[0,1,2,3,5]})", "Invalid specific skill order index"},
+        std::pair{R"({"skill_order_choose_strategy":"specific","specific_skill_order":[0,1,2,3,-1]})", "Invalid specific skill order index"},
+    }) {
+        auto doc = parse(options);
+        auto config = sized_config();
+        expect_error([&] { SekaiDeckRecommendC::apply_skill_strategy_options(config, doc.root()); }, expected);
+    }
+    // Haruki Cloud sends an order with a user-chosen non-specific strategy; it is ignored.
+    auto ignored = parse(R"({"skill_order_choose_strategy":"max","specific_skill_order":[9,9]})");
+    auto max_order = sized_config();
+    SekaiDeckRecommendC::apply_skill_strategy_options(max_order, ignored.root());
+    assert(max_order.liveSkillOrder == LiveSkillOrder::best);
+    assert(!max_order.specificSkillOrder.has_value());
+    auto specific = parse(R"({"skill_order_choose_strategy":"specific","specific_skill_order":[2,1,0]})");
+    auto three_member = sized_config(3);
+    SekaiDeckRecommendC::apply_skill_strategy_options(three_member, specific.root());
+    assert(three_member.specificSkillOrder == std::vector<int>({2, 1, 0}));
+
+    const int multi = mapEnum(EnumMap::liveType, "multi");
+    for (const auto& [options, expected] : {
+        std::pair{R"({"multi_live_teammate_score_up":-1})", "Invalid multi live teammate score up"},
+        std::pair{R"({"multi_live_teammate_score_up":1001})", "Invalid multi live teammate score up"},
+        std::pair{R"({"multi_live_teammate_power":-1})", "Invalid multi live teammate power"},
+        std::pair{R"({"multi_live_teammate_power":10000001})", "Invalid multi live teammate power"},
+    }) {
+        auto doc = parse(options);
+        DeckRecommendConfig config{};
+        expect_error([&] { SekaiDeckRecommendC::apply_multi_live_options(config, doc.root(), multi); }, expected);
+    }
+
+    std::string long_list = R"({"target":"bonus","target_bonus_list":[)";
+    for (int i = 0; i <= static_cast<int>(kMaxTargetBonusListSize); ++i) {
+        long_list += (i ? "," : "") + std::to_string(i);
+    }
+    long_list += "]}";
+    for (const auto& [options, expected] : {
+        std::pair{long_list, std::string("must not contain more than")},
+        std::pair{std::string(R"({"target":"bonus","target_bonus_list":[2000000000]})"), std::string("Invalid target bonus")},
+        std::pair{std::string(R"({"target":"bonus","target_bonus_list":[-1]})"), std::string("Invalid target bonus")},
+    }) {
+        auto doc = parse(options);
+        DeckRecommendConfig config{};
+        expect_error([&] { SekaiDeckRecommendC::apply_target_options(config, doc.root(), false); }, expected);
+    }
+
+    auto seven_skills = parse(R"({"skills":[{"cardId":1},{"cardId":2},{"cardId":3},{"cardId":4},{"cardId":5},{"cardId":6},{"cardId":7}]})");
+    expect_error([&] { parse_live_skills(seven_skills.root()); }, "must not contain more than 6");
+    auto six_skills = parse(R"({"skills":[{"cardId":1},{"cardId":2},{"cardId":3},{"cardId":4},{"cardId":5},{"cardId":6}]})");
+    assert(parse_live_skills(six_skills.root())->size() == 6);
+}
+
+void test_input_size_limits() {
+    const std::string small = R"({"a":1})";
+    expect_error([&] { parse_json_bytes(small.data(), small.size(), "tiny input", 3); }, "tiny input exceeds the 3 byte limit");
+    assert(parse_json_bytes(small.data(), small.size(), "tiny input", small.size()).root().is_object());
+
+    // Inline user data beyond the cap is refused before it is parsed.
+    const std::string oversized =
+        std::string(R"({"user_data_str":")") + std::string(kMaxUserdataBytes + 1, 'a') + "\"}";
+    auto oversized_doc = parse_json_bytes(oversized.data(), oversized.size(), "options");
+    SekaiDeckRecommendC bridge;
+    expect_error([&] { bridge.resolve_userdata(oversized_doc.root()); }, "user data exceeds the 64 MiB limit");
+
+    std::string batch = "[";
+    for (std::size_t i = 0; i <= kMaxBatchItems; ++i) {
+        batch += i ? ",{}" : "{}";
+    }
+    batch += "]";
+    auto batch_doc = parse(batch);
+    expect_error(
+        [&] { bridge.recommend_batch(batch_doc.root(), 0, "jp", "hash", 2, 4); },
+        "batch recommend accepts at most 256 options"
+    );
+
+    // Music metas files: only bounded regular files are read.
+    const char* sparse_path = "/tmp/deck-service-musicmetas-sparse.json";
+    { std::ofstream sparse(sparse_path); }
+    std::filesystem::resize_file(sparse_path, kMaxMusicMetasBytes + 1);
+    expect_error([&] { bridge.update_musicmetas_file(sparse_path, "jp"); }, "music metas file exceeds");
+    assert(std::remove(sparse_path) == 0);
+    expect_error([&] { bridge.update_musicmetas_file("/dev/zero", "jp"); }, "Music metas file not found");
+    expect_error([&] { bridge.update_musicmetas_file("/tmp", "jp"); }, "Music metas file not found");
+    expect_error([&] { bridge.update_masterdata("/dev/zero", "jp"); }, "Master data directory not found");
+}
+
+void test_bounded_userdata_cache() {
+    BoundedUserdataCache<int> by_count(2, 1000);
+    by_count.put("a", 1, 10);
+    by_count.put("b", 2, 10);
+    by_count.put("c", 3, 10);
+    assert(by_count.size() == 2);
+    assert(by_count.find("a") == nullptr);
+    assert(*by_count.find("c") == 3);
+
+    BoundedUserdataCache<int> by_bytes(64, 100);
+    by_bytes.put("a", 1, 60);
+    by_bytes.put("b", 2, 30);
+    assert(by_bytes.size() == 2 && by_bytes.bytes() == 90);
+    by_bytes.put("c", 3, 30);
+    assert(by_bytes.find("a") == nullptr && by_bytes.bytes() == 60);
+    by_bytes.put("b", 4, 50);  // replacing an entry re-weighs it
+    assert(*by_bytes.find("b") == 4 && by_bytes.bytes() == 80);
+    by_bytes.put("huge", 5, 500);  // the newest entry is always kept
+    assert(by_bytes.size() == 1 && *by_bytes.find("huge") == 5);
+
+    UserData userdata{};
+    userdata.userCards.resize(1000);
+    assert(estimate_userdata_bytes(userdata) >= 1000 * sizeof(UserCard));
+}
+
+void test_c_api_hardening() {
+    expect_c_error(deck_recommend_init_data_path(nullptr), "path is required");
+    auto handle = deck_recommend_create();
+    assert(handle != nullptr);
+    expect_c_error(deck_recommend_update_masterdata(handle, nullptr, "jp"), "base_dir is required");
+    expect_c_error(deck_recommend_update_masterdata(handle, "/tmp", nullptr), "region is required");
+    expect_c_error(deck_recommend_update_musicmetas(handle, nullptr, "jp"), "file_path is required");
+    expect_c_error(deck_recommend_update_musicmetas(handle, "/dev/zero", "jp"), "Music metas file not found");
+    expect_c_error(deck_recommend_update_masterdata_from_json(handle, "{}", nullptr), "region is required");
+
+    const char* error = nullptr;
+    const std::string with_path = R"({"region":"jp","live_type":"multi","music_id":1,"music_diff":"master","user_data_file_path":"/etc/passwd"})";
+    assert(deck_recommend_recommend(handle, with_path.c_str(), &error) == nullptr);
+    expect_c_error(error, "user_data_file_path is not supported");
+
+    error = nullptr;
+    const std::string wb_path = R"({"region":"jp","user_data_file_path":"/etc/passwd"})";
+    assert(deck_recommend_get_world_bloom_support_cards(handle, wb_path.c_str(), &error) == nullptr);
+    expect_c_error(error, "user_data_file_path is not supported");
+
+    error = nullptr;
+    const std::string calc_path = R"({"region":"jp","mode":"deck","user_data_file_path":"/etc/passwd"})";
+    assert(deck_recommend_calculate(handle, calc_path.c_str(), &error) == nullptr);
+    expect_c_error(error, "user_data_file_path is not supported");
+
+    // The out-of-memory sentinel is static and must be ignored by free.
+    deck_recommend_free_string(kOutOfMemoryError);
+    deck_recommend_free_string(nullptr);
+    deck_recommend_destroy(handle);
+}
+
 } // namespace
 
 void test_limited_auto_policy() {
@@ -827,6 +1086,11 @@ int main() {
     test_validation_paths();
     test_userdata_and_calculation_paths();
     test_legacy_update_entry_points();
+    test_strict_option_types();
+    test_numeric_option_bounds();
+    test_input_size_limits();
+    test_bounded_userdata_cache();
+    test_c_api_hardening();
     std::cout << "C++ bridge unit tests passed\n";
     return 0;
 }

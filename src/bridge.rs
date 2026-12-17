@@ -70,7 +70,7 @@ impl DeckRecommend {
     pub fn init_data_path(path: &str) -> Result<(), String> {
         let started = Instant::now();
         tracing::debug!(data_path = %path, "ffi init_data_path start");
-        let c_path = ffi::to_cstring(path);
+        let c_path = ffi::to_cstring(path)?;
         let err = unsafe { ffi::deck_recommend_init_data_path(c_path.as_ptr()) };
         let result = unsafe { ffi::check_error(err) };
         if result.is_ok() {
@@ -85,8 +85,8 @@ impl DeckRecommend {
     pub fn update_masterdata(&self, base_dir: &str, region: &str) -> Result<(), String> {
         let started = Instant::now();
         tracing::debug!(region = %region, base_dir = %base_dir, "ffi update_masterdata start");
-        let c_dir = ffi::to_cstring(base_dir);
-        let c_region = ffi::to_cstring(region);
+        let c_dir = ffi::to_cstring(base_dir)?;
+        let c_region = ffi::to_cstring(region)?;
         let err = unsafe {
             ffi::deck_recommend_update_masterdata(self.handle, c_dir.as_ptr(), c_region.as_ptr())
         };
@@ -113,7 +113,7 @@ impl DeckRecommend {
             "ffi update_masterdata_from_json start"
         );
         let json_str = sonic_rs::to_string(data).map_err(|e| e.to_string())?;
-        let c_region = ffi::to_cstring(region);
+        let c_region = ffi::to_cstring(region)?;
         let err = unsafe {
             ffi::deck_recommend_update_masterdata_from_json_n(
                 self.handle,
@@ -137,8 +137,8 @@ impl DeckRecommend {
     pub fn update_musicmetas(&self, file_path: &str, region: &str) -> Result<(), String> {
         let started = Instant::now();
         tracing::debug!(region = %region, file_path = %file_path, "ffi update_musicmetas start");
-        let c_path = ffi::to_cstring(file_path);
-        let c_region = ffi::to_cstring(region);
+        let c_path = ffi::to_cstring(file_path)?;
+        let c_region = ffi::to_cstring(region)?;
         let err = unsafe {
             ffi::deck_recommend_update_musicmetas(self.handle, c_path.as_ptr(), c_region.as_ptr())
         };
@@ -160,7 +160,7 @@ impl DeckRecommend {
             data_bytes = data.len(),
             "ffi update_musicmetas_from_string start"
         );
-        let c_region = ffi::to_cstring(region);
+        let c_region = ffi::to_cstring(region)?;
         let err = unsafe {
             ffi::deck_recommend_update_musicmetas_from_string_n(
                 self.handle,

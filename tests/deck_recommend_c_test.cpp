@@ -886,7 +886,6 @@ void test_numeric_option_bounds() {
     expect_error([&] { SekaiDeckRecommendC::apply_sa_options(sa_config, sa_type.root()); }, "run_num must be an integer");
 
     for (const auto& [options, expected] : {
-        std::pair{R"({"skill_order_choose_strategy":"max","specific_skill_order":[0,1,2,3,4]})", "only valid when"},
         std::pair{R"({"skill_order_choose_strategy":"specific"})", "specific_skill_order is required"},
         std::pair{R"({"skill_order_choose_strategy":"specific","specific_skill_order":[0,1,2]})", "size must equal"},
         std::pair{R"({"skill_order_choose_strategy":"specific","specific_skill_order":[0,1,2,3,5]})", "Invalid specific skill order index"},
@@ -896,6 +895,12 @@ void test_numeric_option_bounds() {
         auto config = sized_config();
         expect_error([&] { SekaiDeckRecommendC::apply_skill_strategy_options(config, doc.root()); }, expected);
     }
+    // Haruki Cloud sends an order with a user-chosen non-specific strategy; it is ignored.
+    auto ignored = parse(R"({"skill_order_choose_strategy":"max","specific_skill_order":[9,9]})");
+    auto max_order = sized_config();
+    SekaiDeckRecommendC::apply_skill_strategy_options(max_order, ignored.root());
+    assert(max_order.liveSkillOrder == LiveSkillOrder::best);
+    assert(!max_order.specificSkillOrder.has_value());
     auto specific = parse(R"({"skill_order_choose_strategy":"specific","specific_skill_order":[2,1,0]})");
     auto three_member = sized_config(3);
     SekaiDeckRecommendC::apply_skill_strategy_options(three_member, specific.root());

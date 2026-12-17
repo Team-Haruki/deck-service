@@ -172,10 +172,12 @@ use the binary protocol described below. Request bodies are limited to
 128 MiB, except `POST /update/masterdata/json` (1000 MiB), which carries whole
 master data snapshots; past the limit the response is 413.
 
-Request input is validated before it reaches the engine: a field of the wrong
-JSON type (for example `"limit": "10"` or `"filter_other_unit": 1`) or an
+Request input is validated before it reaches the engine: a scalar field of the
+wrong JSON type (for example `"limit": "10"` or `"filter_other_unit": 1`) or an
 integer outside the 32-bit range is rejected with an error rather than being
-read as `0`/`false`, and no option can name a file on the server.
+read as `0`/`false`, and no option can name a file on the server. Container
+options of the wrong type (a non-object `ga_options` or `sa_options`, a
+non-array `single_card_configs`) are ignored and the defaults apply, as before.
 
 ### Health Check
 
@@ -205,7 +207,7 @@ Content-Type: application/json
 | Field | Type | Description |
 | --- | --- | --- |
 | `target` | `string` | Optimization target (`"score"`, `"skill"`, `"power"`, `"bonus"`) |
-| `algorithm` | `string` | Search algorithm (`"dfs"`, `"ga"`, `"dfs_ga"`, `"rl"`, `"xbb"`; `"xbb"` is an exact branch-and-bound that returns the exact top decks within a few milliseconds, not available for `target_bonus_list`) |
+| `algorithm` | `string` | Search algorithm (`"dfs"`, `"ga"`, `"dfs_ga"`, `"rl"`, `"xbb"`; `"xbb"` is a branch-and-bound search that returns the exact top decks when it completes, usually within a few milliseconds; if `timeout_ms` expires first it returns the best decks found so far. Not available for `target_bonus_list`) |
 | `userdata_hash` | `string` | Hash returned by `/cache_userdata` for server-side cached userdata |
 | `user_data_str` | `string` | User data as inline JSON string |
 | `event_id` | `int` | Event ID |
@@ -507,14 +509,18 @@ logged as a warning (`missing_optional_count`, `missing_optional`).
 The directory path (`POST /update/masterdata`) is not audited: its files are
 read inside the engine.
 
-`base_dir` (and the directory it resolves to) and the `file_path` of
-`POST /update/musicmetas` must lie inside a data location this process is
-configured to read: `DECK_MASTERDATA_DIR`, `DECK_MASTERDATA_BASE_DIR`,
+The `file_path` of `POST /update/musicmetas` and the directory that
+`POST /update/masterdata` finally loads must lie inside a data location this
+process is configured to read: `DECK_MASTERDATA_DIR`, `DECK_MASTERDATA_BASE_DIR`,
 `DECK_MUSICMETAS_DIR`, `DECK_MUSICMETAS_BASE_DIR`, the files named by
 `DECK_MUSICMETAS_FILE_<REGION>`, or the built-in `/data`, `/masterdata` and
 `/app/data`. Paths are resolved (symlinks, `..`) first; anything else gets 400
 `path is not inside a data directory configured for this service`. A music
-metas file must be a regular file of at most 64 MiB.
+metas file must be a regular file of at most 64 MiB. A `base_dir` outside these
+locations is not refused: it is ignored and the directory is resolved from this
+node's own locations (`/data/<region>`, `/masterdata/<region>`, ...), which is
+what already happened when a caller's path did not exist on the node; the update
+proceeds if that resolves to valid master data and returns 400 otherwise.
 
 ### Update Music Metas (from file)
 

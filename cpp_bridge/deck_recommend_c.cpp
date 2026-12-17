@@ -1464,12 +1464,14 @@ public:
         if (order_strategy == "min") config.liveSkillOrder = LiveSkillOrder::worst;
         if (order_strategy == "specific") config.liveSkillOrder = LiveSkillOrder::specific;
         // Same rules as the Python/wasm bindings; needs config.member.
-        if (auto specific_order = json_opt<std::vector<int>>(opts, "specific_skill_order")) {
-            if (order_strategy != "specific") {
-                throw std::invalid_argument(
-                    "specific_skill_order is only valid when skill_order_choose_strategy is specific."
-                );
-            }
+        auto specific_order = json_opt<std::vector<int>>(opts, "specific_skill_order");
+        // Haruki Cloud sends the order together with a user-chosen non-specific
+        // strategy; the engine only reads it for "specific", so it is ignored
+        // otherwise, as before.
+        if (specific_order && order_strategy != "specific") {
+            specific_order.reset();
+        }
+        if (specific_order) {
             if (static_cast<int>(specific_order->size()) != config.member) {
                 throw std::invalid_argument("specific_skill_order size must equal to member count.");
             }

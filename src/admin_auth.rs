@@ -32,7 +32,18 @@ impl AdminAuth {
     /// [`MIN_TOKEN_LEN`] so a typo cannot silently weaken the check.
     pub fn from_env() -> Self {
         let raw = std::env::var(ADMIN_TOKEN_ENV).unwrap_or_default();
-        Self::from_tokens(raw.split(',')).unwrap_or_else(|err| panic!("{ADMIN_TOKEN_ENV}: {err}"))
+        Self::from_setting(&raw).unwrap_or_else(|err| panic!("{ADMIN_TOKEN_ENV}: {err}"))
+    }
+
+    /// Parses the `DECK_ADMIN_TOKEN` value. Empty or whitespace disables auth;
+    /// a non-empty value that yields no token (for example `","`) is an error,
+    /// so a broken setting cannot silently leave the admin routes open.
+    pub fn from_setting(raw: &str) -> Result<Self, String> {
+        let auth = Self::from_tokens(raw.split(','))?;
+        if !raw.trim().is_empty() && !auth.is_enabled() {
+            return Err("the value is set but contains no token".to_owned());
+        }
+        Ok(auth)
     }
 
     pub fn from_tokens<'a>(tokens: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
@@ -196,6 +207,24 @@ mod tests {
         assert_eq!(
             status(app(make()), "GET", "/state/masterdata", None).await,
             StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn setting_without_any_token_is_refused() {
+        assert!(!AdminAuth::from_setting("").unwrap().is_enabled());
+        assert!(!AdminAuth::from_setting("  ").unwrap().is_enabled());
+        assert!(AdminAuth::from_setting(",").is_err());
+        assert!(AdminAuth::from_setting(" , ,").is_err());
+        assert!(
+            AdminAuth::from_setting(&format!("{TOKEN},"))
+                .unwrap()
+                .is_enabled()
+        );
+        assert!(
+            AdminAuth::from_setting(&format!("{TOKEN},{OTHER}"))
+                .unwrap()
+                .is_enabled()
         );
     }
 

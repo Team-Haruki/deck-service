@@ -84,7 +84,7 @@ All Rust source files are directly in `src/` — no nested modules:
 | `handlers.rs` | Axum route handler functions |
 | `models.rs` | Serde request/response types (mirrors Python `.pyi` interface) |
 | `bridge.rs` | Safe wrapper around FFI (owns the C++ handle, implements `Drop`) |
-| `admin_auth.rs` | Bearer-token check for the admin routes (`/update/*`) from `DECK_ADMIN_TOKEN` (comma-separated, at least 16 characters each; unset keeps them open with a startup warning); runs as the outermost middleware so it precedes body limits and zstd decoding |
+| `admin_auth.rs` | Bearer-token check for the admin routes (`/update/*`) from `DECK_ADMIN_TOKEN` (comma-separated, at least 16 characters each; unset or empty keeps them open with a startup warning, a value with no token refuses to start); runs as the outermost middleware so it precedes body limits and zstd decoding |
 | `ffi.rs` | Raw `unsafe extern "C"` declarations + helper functions |
 | `state.rs` | `AppState`, `EnginePool` (reader/writer concurrency), `invalidate_userdata`; re-exports `UserdataCache` |
 | `userdata_cache.rs` | `UserdataCache`: LRU userdata payload cache with byte budget, idle TTL and region tags; `CacheStats` for `GET /cache/stats` |

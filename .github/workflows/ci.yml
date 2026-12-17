@@ -66,11 +66,13 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@9ce637dab44626a8009b99fbca3b6ed34a23b6eb
     with:
       defer-moving-tags: true # push :sha-* right away; :main moves after CI OK (docker-tags)
       cache-backend: registry
       cache-mode: max
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   workflows:
     name: Workflow lint

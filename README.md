@@ -228,7 +228,7 @@ Content-Type: application/json
 | `support_skill_max` | `bool` | Treat support cards as max skill level |
 | `filter_other_unit` | `bool` | Filter cards from other units |
 | `fixed_cards` | `int[]` | Cards that must be in the deck |
-| `fixed_characters` | `int[]` | Characters that must be in the deck |
+| `fixed_characters` | `int[]` | Characters that must be in the deck; the first one leads it, unless `forced_leader_character_id` names the leader of a World Link finale |
 | `forced_leader_character_id` | `int` | Force the leader card's character ID |
 | `target_bonus_list` | `int[]` | Optional exact bonus targets for `target: "bonus"` (at most 1000 entries, each 0–100000) |
 | `custom_bonus_character_ids` | `int[]` | Optional custom mixed-event bonus character IDs |

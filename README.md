@@ -371,7 +371,13 @@ Items of the same song can share one copy of its chart: put it in the optional t
   "userdata_hash": "...",
   "music_charts": { "74-expert": "#TITLE ..." },
   "batch_options": [
-    { "live_type": "challenge", "music_id": 74, "music_diff": "expert", "music_chart_ref": "74-expert" }
+    {
+      "live_type": "challenge",
+      "challenge_live_character_id": 21,
+      "music_id": 74,
+      "music_diff": "expert",
+      "music_chart_ref": "74-expert"
+    }
   ]
 }
 ```

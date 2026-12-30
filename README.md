@@ -243,6 +243,8 @@ Content-Type: application/json
 | `multi_live_score_up_lower_bound` | `float` | Lower bound for multi-live score-up |
 | `skill_order_choose_strategy` | `string` | Skill order strategy passed through to the engine |
 | `specific_skill_order` | `int[]` | Explicit skill order; required with, and only valid for, `skill_order_choose_strategy: "specific"`; exactly `member` indices in `0..member-1` |
+| `music_chart` | `string` | Content of the official SUS chart of `music_id` and `music_diff`. Scores are computed from it instead of the music metas; solo and challenge live scores are replayed note by note for every skill order and the decks are sorted again. If it cannot be used, the music metas are used and `chart_error` says why |
+| `micro_options` | `object` | Micro-timing, only used with `music_chart` and not for auto live: `enabled` (default `false`), `fps` (20–1000, default 120), `hit_sigma_ms` (0–1000, default 13), `hit_bias_ms` (-1000–1000, default 0), `success_rate` (0–1, one rate for every micro point, overrides the other three). The expected gain is added to `score` and `live_score`. Multi live is calculated for the room owner; the skill windows of the other players open later |
 | `sa_options` | `object` | Simulated annealing parameters, applied only with `algorithm: "sa"` (`run_num`, `max_iter`, `max_no_improve_iter` ≥ 1, `time_limit_ms` ≥ 0, `start_temprature` ≥ 0, `cooling_rate` in [0, 1]) |
 | `ga_options` | `object` | Genetic algorithm parameters for `ga`, `dfs_ga`, and `rl` (`pop_size` 1–100000, `parent_size` 1–`pop_size`, `elite_size` 0–`pop_size`, `max_iter` and `max_no_improve_iter` ≥ 1, `crossover_rate` and `base_mutation_rate` in [0, 1]) |
 
@@ -292,6 +294,19 @@ user data is used for that call only and is not cached).
   ]
 }
 ```
+
+With a `music_chart` in the request the result also has:
+
+- per deck, `chart_score`: `score` (every note Perfect, for the requested skill order
+  strategy), `score_min` / `score_max` (worst and best skill order), and with micro-timing
+  `micro_score` (including the expected gain) and `micro_score_max` (every attempt
+  succeeds), otherwise `null`
+- `score_source`: `"chart"`, or `"music_metas"` with the reason in `chart_error` and
+  `chart_error_code`: `parse_failed`, `music_not_found` (the master data does not have this
+  music difficulty) or `note_count_mismatch`; both are `null` otherwise
+- `micro_points`: the notes that can be moved into a skill window (`time`, `note_type`,
+  `critical`, `skill_index`, `aim_ms`, `earliest_ms`, `latest_ms`, `success_rate`,
+  `skill_score`)
 
 ### Cache Userdata
 
@@ -347,6 +362,30 @@ Request body: zstd-compressed binary protocol with exactly one JSON segment:
 `batch_options` holds at most 256 items; items may not carry
 `user_data_file_path` (400).
 
+Items of the same song can share one copy of its chart: put it in the optional top-level
+`music_charts` object and refer to it with `music_chart_ref` instead of `music_chart`.
+
+```json
+{
+  "region": "jp",
+  "userdata_hash": "...",
+  "music_charts": { "74-expert": "#TITLE ..." },
+  "batch_options": [
+    {
+      "live_type": "challenge",
+      "challenge_live_character_id": 21,
+      "music_id": 74,
+      "music_diff": "expert",
+      "music_chart_ref": "74-expert"
+    }
+  ]
+}
+```
+
+The keys are chosen by the caller and only valid within the request. An unknown key, or an
+item with both `music_chart` and `music_chart_ref`, rejects the whole request (400), and so
+does `music_chart_ref` outside a batch. The decompressed request may not exceed 64 MiB.
+
 Response: JSON array of per-item results with `alg`, `cost_time`, `wait_time`,
 and either `result` or `error`.
 
@@ -359,7 +398,8 @@ Batch execution adapts to the configured concurrency model. With the default
 `DECK_ENGINE_THREADS=1`, items use separate instances from the Rust engine
 pool. When `DECK_ENGINE_THREADS` is greater than 1, the batch uses one engine
 checkout and the C++ engine's persistent worker pool, which prevents nested
-parallel regions from oversubscribing the CPU.
+parallel regions from oversubscribing the CPU. Batches that use
+`music_chart_ref` always use the engine pool.
 
 ### Binary Protocol
 

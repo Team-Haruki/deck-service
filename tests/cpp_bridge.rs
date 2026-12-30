@@ -540,6 +540,34 @@ fn bridge_validates_recommendation_options_and_shared_caches() {
     ] {
         expect_recommend_error(&second_engine, changed(base.clone(), key, value), expected);
     }
+    for (micro_options, expected) in [
+        (json!([]), "micro_options must be an object"),
+        (json!({"enabled": 1}), "enabled must be a boolean"),
+        (json!({"fps": 5}), "Invalid micro timing fps"),
+        (
+            json!({"hit_sigma_ms": -1}),
+            "Invalid micro timing hit_sigma_ms",
+        ),
+        (
+            json!({"hit_bias_ms": 5000}),
+            "Invalid micro timing hit_bias_ms",
+        ),
+        (
+            json!({"success_rate": 1.5}),
+            "Invalid micro timing success_rate",
+        ),
+    ] {
+        expect_recommend_error(
+            &second_engine,
+            changed(base.clone(), "micro_options", micro_options),
+            expected,
+        );
+    }
+    expect_recommend_error(
+        &second_engine,
+        changed(base.clone(), "music_chart", json!(1)),
+        "music_chart must be a string",
+    );
     for (ga_options, expected) in [
         (json!({"parent_size": 0}), "Invalid ga parent size"),
         (

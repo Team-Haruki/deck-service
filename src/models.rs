@@ -109,6 +109,22 @@ pub struct GaOptions {
     pub no_improve_iter_to_mutation_rate: Option<f64>,
 }
 
+/// Micro-timing: notes just outside a skill window are deliberately hit early or
+/// late so that they are settled inside it. Only used together with `music_chart`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MicroOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_sigma_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_bias_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success_rate: Option<f64>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeckRecommendOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,6 +216,11 @@ pub struct DeckRecommendOptions {
     pub skill_order_choose_strategy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub specific_skill_order: Option<Vec<i32>>,
+    /// Content of the official SUS chart of `music_id` and `music_diff`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music_chart: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_options: Option<MicroOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sa_options: Option<SaOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,6 +311,32 @@ pub struct RecommendSupportDeckCard {
     pub default_image: String,
 }
 
+/// Live score computed from the chart: exact for solo and challenge live, an
+/// estimate for multi and auto live.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChartScore {
+    pub score: i32,
+    pub score_min: i32,
+    pub score_max: i32,
+    pub micro_score: Option<i32>,
+    pub micro_score_max: Option<i32>,
+}
+
+/// A note that can be moved into a skill window. Times in ms are relative to the
+/// note; negative is early.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MicroPoint {
+    pub time: f64,
+    pub note_type: String,
+    pub critical: bool,
+    pub skill_index: i32,
+    pub aim_ms: f64,
+    pub earliest_ms: f64,
+    pub latest_ms: f64,
+    pub success_rate: f64,
+    pub skill_score: f64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RecommendDeck {
     pub score: i32,
@@ -305,6 +352,8 @@ pub struct RecommendDeck {
     pub event_bonus_rate: f64,
     pub support_deck_bonus_rate: f64,
     pub multi_live_score_up: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart_score: Option<ChartScore>,
     pub cards: Vec<RecommendCard>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub support_deck_cards: Option<Vec<RecommendSupportDeckCard>>,
@@ -314,6 +363,16 @@ pub struct RecommendDeck {
 pub struct DeckRecommendResult {
     pub decks: Vec<RecommendDeck>,
     pub cost_ms: f64,
+    /// `chart` or `music_metas`; this and the next three are only set when the
+    /// request had a `music_chart`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart_error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_points: Option<Vec<MicroPoint>>,
 }
 
 #[derive(Debug, Serialize)]

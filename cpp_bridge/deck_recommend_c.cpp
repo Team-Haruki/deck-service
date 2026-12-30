@@ -558,6 +558,44 @@ static void apply_card_config(CardConfig& dst, const json_view& src) {
     if (auto value = json_opt<int>(src, "episode_read_count")) dst.episodeReadCount = *value;
 }
 
+static void json_add_null(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key) {
+    if (!yyjson_mut_obj_add_null(doc, obj, key)) {
+        throw std::runtime_error(std::string("Failed to add JSON null field: ") + key);
+    }
+}
+
+static yyjson_mut_val* chart_score_to_json(yyjson_mut_doc* doc, const ChartScoreDetail& detail) {
+    yyjson_mut_val* j = json_object(doc);
+    json_add(doc, j, "score", detail.score);
+    json_add(doc, j, "score_min", detail.scoreMin);
+    json_add(doc, j, "score_max", detail.scoreMax);
+    for (const auto& [key, value] : {
+        std::pair{"micro_score", detail.microScore},
+        std::pair{"micro_score_max", detail.microScoreMax},
+    }) {
+        if (value.has_value()) {
+            json_add(doc, j, key, *value);
+        } else {
+            json_add_null(doc, j, key);
+        }
+    }
+    return j;
+}
+
+static yyjson_mut_val* micro_point_to_json(yyjson_mut_doc* doc, const ChartMicroPoint& point, bool is_multi) {
+    yyjson_mut_val* j = json_object(doc);
+    json_add(doc, j, "time", static_cast<double>(point.time));
+    json_add(doc, j, "note_type", std::string(point.noteType));
+    json_add(doc, j, "critical", point.critical);
+    json_add(doc, j, "skill_index", point.skillSlot);
+    json_add(doc, j, "aim_ms", point.aimMs);
+    json_add(doc, j, "earliest_ms", point.earliestMs);
+    json_add(doc, j, "latest_ms", point.latestMs);
+    json_add(doc, j, "success_rate", point.successRate);
+    json_add(doc, j, "skill_score", is_multi ? point.skillScoreMulti : point.skillScore);
+    return j;
+}
+
 static yyjson_mut_val* recommend_deck_to_json(yyjson_mut_doc* doc, const RecommendDeck& deck) {
     yyjson_mut_val* dj = json_object(doc);
     json_add(doc, dj, "score", deck.score);
@@ -573,6 +611,9 @@ static yyjson_mut_val* recommend_deck_to_json(yyjson_mut_doc* doc, const Recomme
     json_add(doc, dj, "event_bonus_rate", deck.eventBonus.value_or(0.0));
     json_add(doc, dj, "support_deck_bonus_rate", deck.supportDeckBonus.value_or(0.0));
     json_add(doc, dj, "multi_live_score_up", deck.multiLiveScoreUp);
+    if (deck.chartScore.has_value()) {
+        json_add_value(doc, dj, "chart_score", chart_score_to_json(doc, *deck.chartScore));
+    }
 
     if (deck.supportDeckCards.has_value()) {
         yyjson_mut_val* support_cards_json = json_array(doc);
@@ -1669,6 +1710,60 @@ public:
         // json_strict<double> already guarantees.
     }
 
+    // How the request's music_chart was used. Absent when the request had none, so
+    // such responses stay as they were.
+    struct ChartOutcome {
+        std::shared_ptr<const ChartScorer> scorer = nullptr;
+        std::optional<ChartError> error = std::nullopt;
+        bool micro = false;
+        bool is_multi = false;
+    };
+
+    // Same rules as the Python/wasm bindings: bad micro_options are an error, an
+    // unusable chart falls back to the music metas and is reported in the result.
+    static std::optional<ChartOutcome> apply_chart_options(
+        DeckRecommendConfig& config,
+        const json_view& opts,
+        const MasterData& masterdata,
+        int live_type,
+        double auto_coefficient
+    ) {
+        MicroTimingConfig timing{};
+        if (opts.contains("micro_options") && !opts["micro_options"].is_null()) {
+            const auto micro = opts["micro_options"];
+            if (!micro.is_object()) {
+                throw std::invalid_argument("micro_options must be an object");
+            }
+            config.microTiming = json_opt<bool>(micro, "enabled").value_or(false);
+            if (auto value = json_opt<double>(micro, "fps")) timing.fps = *value;
+            if (auto value = json_opt<double>(micro, "hit_sigma_ms")) timing.hitSigmaMs = *value;
+            if (auto value = json_opt<double>(micro, "hit_bias_ms")) timing.hitBiasMs = *value;
+            timing.successRate = json_opt<double>(micro, "success_rate");
+            validateMicroTiming(timing);
+        }
+        auto chart = json_opt<std::string>(opts, "music_chart");
+        if (!chart || config.target == RecommendTarget::Mysekai) {
+            return std::nullopt;
+        }
+        ChartOutcome outcome{};
+        outcome.is_multi = Enums::LiveType::isMulti(live_type);
+        outcome.micro = config.microTiming && !Enums::LiveType::isAuto(live_type);
+        try {
+            config.chartScorer = loadChartScorer(
+                masterdata,
+                config.musicId,
+                config.musicDiff,
+                *chart,
+                timing,
+                auto_coefficient
+            );
+            outcome.scorer = config.chartScorer;
+        } catch (const ChartError& error) {
+            outcome.error = error;
+        }
+        return outcome;
+    }
+
     static void apply_timeout_option(
         DeckRecommendConfig& config,
         const json_view& opts,
@@ -1749,7 +1844,8 @@ public:
     static std::string serialize_recommendation_result(
         const std::vector<RecommendDeck>& decks,
         double cost_ms,
-        double auto_coefficient = AutoScorePolicy::baseline
+        double auto_coefficient = AutoScorePolicy::baseline,
+        const std::optional<ChartOutcome>& chart = std::nullopt
     ) {
         MutableJsonDoc out_doc;
         yyjson_mut_val* result_json = json_object(out_doc.get());
@@ -1763,6 +1859,23 @@ public:
         }
         json_add_value(out_doc.get(), result_json, "decks", decks_json);
         json_add(out_doc.get(), result_json, "cost_ms", cost_ms);
+        if (chart) {
+            json_add(out_doc.get(), result_json, "score_source", std::string(chart->scorer ? "chart" : "music_metas"));
+            if (chart->error) {
+                json_add(out_doc.get(), result_json, "chart_error", std::string(chart->error->what()));
+                json_add(out_doc.get(), result_json, "chart_error_code", std::string(chart->error->code()));
+            } else {
+                json_add_null(out_doc.get(), result_json, "chart_error");
+                json_add_null(out_doc.get(), result_json, "chart_error_code");
+            }
+            yyjson_mut_val* micro_points = json_array(out_doc.get());
+            if (chart->scorer && chart->micro) {
+                for (const auto& point : chart->scorer->getMicroPoints()) {
+                    json_array_append(micro_points, micro_point_to_json(out_doc.get(), point, chart->is_multi));
+                }
+            }
+            json_add_value(out_doc.get(), result_json, "micro_points", micro_points);
+        }
         return dump_mutable_json(result_json);
     }
 
@@ -2052,6 +2165,7 @@ public:
         int challenge_character_id = resolve_challenge_character_id(opts, live.is_challenge);
         int world_bloom_character_id = resolve_world_bloom_character_id(opts, dp, event_id);
         DeckRecommendConfig config = build_recommend_config(opts, dp, live, default_timeout_ms);
+        const auto chart = apply_chart_options(config, opts, *masterdata, live.type, auto_coefficient);
 
         // --- execute recommendation ---
         // Match the upstream bindings: cost_ms measures only the search
@@ -2068,7 +2182,7 @@ public:
         double cost_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - search_started
         ).count();
-        return serialize_recommendation_result(result, cost_ms, auto_coefficient);
+        return serialize_recommendation_result(result, cost_ms, auto_coefficient, chart);
     }
 
     std::string recommend_batch(

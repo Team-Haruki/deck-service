@@ -161,6 +161,81 @@ void test_result_serializers() {
     assert(result.find("\"cost_ms\":1.25") != std::string::npos);
 }
 
+void test_chart_options() {
+    // Six skills 8 s apart, a tap inside each window and one exactly at its end.
+    std::string chart = "#00002: 4\\n#BPM01: 120\\n#00008: 01\\n";
+    for (int k = 0; k < 6; ++k) {
+        const int bar = 4 * k + 1;
+        auto line = [&](int offset, const std::string& rest) {
+            const auto number = std::to_string(bar + offset);
+            chart += "#" + std::string(3 - number.size(), '0') + number + rest + "\\n";
+        };
+        line(0, "10: 41");
+        line(1, "12: 11");
+        line(2, "12: 0011");
+    }
+    const int expert = mapEnum(EnumMap::musicDifficulty, "expert");
+    MasterData masterdata{};
+    masterdata.musicDifficulties.push_back(MusicDifficulty{1, 7, expert, 5, 0, 12});
+    auto apply = [&](const std::string& options, const char* live_type, DeckRecommendConfig& config,
+                     double auto_coefficient = AutoScorePolicy::baseline) {
+        config.musicId = 7;
+        config.musicDiff = expert;
+        auto doc = parse(options.c_str());
+        return SekaiDeckRecommendC::apply_chart_options(
+            config, doc.root(), masterdata, mapEnum(EnumMap::liveType, live_type), auto_coefficient
+        );
+    };
+    const std::string with_chart = R"({"micro_options":{"enabled":true,"success_rate":0.5},"music_chart":")" + chart + "\"}";
+
+    DeckRecommendConfig solo{};
+    auto outcome = apply(with_chart, "solo", solo);
+    assert(outcome && outcome->scorer && !outcome->error && outcome->micro && !outcome->is_multi);
+    assert(solo.chartScorer == outcome->scorer && solo.microTiming);
+    assert(outcome->scorer->getMicroPoints().size() == 6);
+    auto json = SekaiDeckRecommendC::serialize_recommendation_result({}, 1.0, AutoScorePolicy::baseline, outcome);
+    assert(json.find("\"score_source\":\"chart\"") != std::string::npos);
+    assert(json.find("\"chart_error\":null,\"chart_error_code\":null") != std::string::npos);
+    assert(json.find("\"note_type\":\"normal\"") != std::string::npos);
+    assert(json.find("\"success_rate\":0.5") != std::string::npos);
+
+    // The limited-time auto live coefficient applies to the chart's coefficients too.
+    DeckRecommendConfig auto_live{};
+    auto limited = apply(with_chart, "auto", auto_live, 1.0);
+    assert(limited && limited->scorer && !limited->micro);
+    const auto normal_meta = outcome->scorer->applyTo(MusicMeta{});
+    const auto limited_meta = limited->scorer->applyTo(MusicMeta{});
+    assert(std::abs(normal_meta.base_score_auto - 0.7) < 1e-9);
+    assert(std::abs(limited_meta.base_score_auto - 1.0) < 1e-9);
+    assert(limited_meta.base_score == normal_meta.base_score);
+
+    DeckRecommendConfig broken{};
+    auto failed = apply(R"({"music_chart":"x"})", "solo", broken);
+    assert(failed && !failed->scorer && failed->error && !broken.chartScorer);
+    json = SekaiDeckRecommendC::serialize_recommendation_result({}, 1.0, AutoScorePolicy::baseline, failed);
+    assert(json.find("\"score_source\":\"music_metas\"") != std::string::npos);
+    assert(json.find("\"chart_error\":\"Invalid chart") != std::string::npos);
+    assert(json.find("\"chart_error_code\":\"parse_failed\"") != std::string::npos);
+    masterdata.musicDifficulties[0].totalNoteCount = 13;
+    DeckRecommendConfig mismatched{};
+    failed = apply(with_chart, "solo", mismatched);
+    assert(failed && failed->error && failed->error->code() == std::string("note_count_mismatch"));
+    masterdata.musicDifficulties.clear();
+    failed = apply(with_chart, "solo", mismatched);
+    assert(failed && failed->error && failed->error->code() == std::string("music_not_found"));
+
+    DeckRecommendConfig absent{};
+    assert(!apply("{}", "solo", absent));
+    json = SekaiDeckRecommendC::serialize_recommendation_result({}, 1.0);
+    assert(json.find("score_source") == std::string::npos);
+
+    RecommendDeck deck{};
+    deck.chartScore = ChartScoreDetail{.score = 5, .scoreMin = 4, .scoreMax = 6, .microScore = 7};
+    MutableJsonDoc doc;
+    json = dump_mutable_json(recommend_deck_to_json(doc.get(), deck));
+    assert(json.find(R"("chart_score":{"score":5,"score_min":4,"score_max":6,"micro_score":7,"micro_score_max":null})") != std::string::npos);
+}
+
 void test_live_skill_parser() {
     auto empty = parse(R"({})");
     assert(!parse_live_skills(empty.root()).has_value());
@@ -1081,6 +1156,7 @@ int main() {
     test_limited_auto_policy();
     test_json_helpers();
     test_result_serializers();
+    test_chart_options();
     test_live_skill_parser();
     test_configuration_helpers();
     test_validation_paths();

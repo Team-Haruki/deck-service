@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,7 +14,7 @@ use axum::http::{
 use axum::response::{IntoResponse, Response};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer};
-use sonic_rs::{LazyValue, json};
+use sonic_rs::{JsonValueTrait, LazyValue, json};
 
 use crate::error::AppError;
 use crate::masterdata::{confine_to_roots, resolve_masterdata_base_dir};
@@ -580,6 +581,8 @@ struct RecommendRequestMeta {
     // Parsed to reject unknown values with 400; the raw JSON reaches the engine.
     #[serde(default)]
     multi_unit_bonus_evaluation: Option<MultiUnitBonusEvaluation>,
+    #[serde(default)]
+    music_chart_ref: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -588,6 +591,79 @@ struct BatchRecommendRequest<'a> {
     #[serde(borrow)]
     batch_options: Vec<LazyValue<'a>>,
     userdata_hash: String,
+    #[serde(borrow, default)]
+    music_charts: HashMap<String, LazyValue<'a>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchChartFields {
+    #[serde(default)]
+    music_chart: Option<IgnoredAny>,
+    #[serde(default)]
+    music_chart_ref: Option<String>,
+}
+
+/// One batch item: its raw JSON and the chart it refers to, as a JSON string literal.
+#[derive(Debug)]
+struct BatchOption<'a> {
+    json: String,
+    chart: Option<&'a str>,
+}
+
+impl BatchOption<'_> {
+    /// The JSON for the engine. The chart is only copied in here, one item at a
+    /// time, so that a batch does not hold one copy per item. It goes first
+    /// because the bridge reads the first of two equal keys (`"music_chart": null`).
+    fn engine_json(&self) -> Cow<'_, str> {
+        match (self.chart, self.json.trim_start().strip_prefix('{')) {
+            (Some(chart), Some(rest)) => Cow::Owned(format!("{{\"music_chart\":{chart},{rest}")),
+            _ => Cow::Borrowed(&self.json),
+        }
+    }
+}
+
+/// Look up the `music_chart_ref` of every item in the request's `music_charts`.
+fn resolve_batch_charts<'a>(
+    options: &[LazyValue<'_>],
+    charts: &'a HashMap<String, LazyValue<'_>>,
+) -> Result<Vec<BatchOption<'a>>, AppError> {
+    if let Some(key) = charts
+        .iter()
+        .find_map(|(key, chart)| (!chart.is_str()).then_some(key))
+    {
+        return Err(AppError::BadRequest(format!(
+            "music_charts[{key:?}] must be a string"
+        )));
+    }
+    options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let json = option.as_raw_str();
+            let fields: BatchChartFields = sonic_rs::from_str(json).map_err(|e| {
+                AppError::BadRequest(format!("invalid batch_options[{index}]: {e}"))
+            })?;
+            let chart = match fields.music_chart_ref {
+                None => None,
+                Some(_) if fields.music_chart.is_some() => {
+                    return Err(AppError::BadRequest(format!(
+                        "batch_options[{index}] has both music_chart and music_chart_ref"
+                    )));
+                }
+                Some(key) => {
+                    Some(charts.get(&key).map(LazyValue::as_raw_str).ok_or_else(|| {
+                        AppError::BadRequest(format!(
+                            "batch_options[{index}]: music_chart_ref {key:?} is not in music_charts"
+                        ))
+                    })?)
+                }
+            };
+            Ok(BatchOption {
+                json: json.to_owned(),
+                chart,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -618,6 +694,11 @@ async fn recommend_legacy(
     let meta: RecommendRequestMeta = sonic_rs::from_slice(body.as_ref())
         .map_err(|e| AppError::BadRequest(format!("invalid recommend payload: {e}")))?;
     reject_server_path_fields(body.as_ref())?;
+    if meta.music_chart_ref.is_some() {
+        return Err(AppError::BadRequest(
+            "music_chart_ref is only accepted in a batch; send the chart in music_chart".into(),
+        ));
+    }
     let userdata_hash = normalize_userdata_hash(meta.userdata_hash.as_deref());
     let userdata_payload =
         resolve_userdata_payload(state.as_ref(), userdata_hash.as_deref(), &meta.region)?;
@@ -721,16 +802,21 @@ async fn recommend_batch(
         region,
         batch_options,
         userdata_hash,
+        music_charts,
     } = req;
-    let batch_options = batch_options
-        .into_iter()
-        .map(|option| option.as_raw_str().to_owned())
-        .collect::<Vec<_>>();
+    let batch_options = resolve_batch_charts(&batch_options, &music_charts)?;
     let userdata_payload =
         resolve_userdata_payload(state.as_ref(), Some(userdata_hash.as_str()), &region)?
             .expect("batch recommend requires userdata payload");
     let default_timeout_ms = state.debug.default_recommend_timeout_ms;
-    let results = if state.debug.engine_thread_count > 1 {
+    // The native path takes the whole batch as one JSON text, which would need a
+    // copy of the chart per item.
+    let has_charts = batch_options.iter().any(|option| option.chart.is_some());
+    let results = if state.debug.engine_thread_count > 1 && !has_charts {
+        let batch_options = batch_options
+            .into_iter()
+            .map(|option| option.json)
+            .collect::<Vec<_>>();
         tokio::task::block_in_place(|| {
             recommend_batch_native(
                 state.as_ref(),
@@ -818,7 +904,7 @@ fn recommend_batch_with_pool(
     region: &str,
     userdata_hash: &str,
     userdata_payload: Arc<str>,
-    batch_options: &[String],
+    batch_options: &[BatchOption<'_>],
     default_timeout_ms: Option<i32>,
 ) -> Result<Vec<BatchRecommendResponseItem>, AppError> {
     let worker_count = state.engines.size().min(batch_options.len());
@@ -834,7 +920,7 @@ fn recommend_batch_with_pool(
                 let mut items = Vec::new();
                 loop {
                     let index = next_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(option_json) = batch_options.get(index) else {
+                    let Some(option) = batch_options.get(index) else {
                         break;
                     };
                     items.push(process_batch_recommend_item(
@@ -844,7 +930,7 @@ fn recommend_batch_with_pool(
                         region,
                         userdata_hash,
                         userdata_payload.as_ref(),
-                        option_json,
+                        option.engine_json().as_ref(),
                         default_timeout_ms,
                     ));
                 }
@@ -1514,8 +1600,9 @@ mod tests {
     use axum::body::Bytes;
 
     use super::{
-        MASTERDATA_REGISTRY_ENDPOINT, RecommendRequestMeta, batch_recommend_response_json,
-        classify_recommend_error, deprecated_response, merge_native_batch_results, parse_json_body,
+        BatchRecommendRequest, MASTERDATA_REGISTRY_ENDPOINT, RecommendRequestMeta,
+        batch_recommend_response_json, classify_recommend_error, deprecated_response,
+        merge_native_batch_results, parse_json_body, resolve_batch_charts,
     };
     use crate::error::AppError;
     use crate::models::{CalculateOptions, MultiUnitBonusEvaluation};
@@ -1617,6 +1704,89 @@ mod tests {
             );
         }
         assert!(super::reject_server_path_fields(b"[").is_err());
+    }
+
+    /// The options as the engine gets them, or the message of the 400.
+    fn batch_engine_options(charts: &str, options: &str) -> Result<Vec<String>, String> {
+        let body = format!(
+            r#"{{"region":"jp","userdata_hash":"h","music_charts":{charts},"batch_options":{options}}}"#
+        );
+        let req: BatchRecommendRequest<'_> = sonic_rs::from_str(&body).unwrap();
+        match resolve_batch_charts(&req.batch_options, &req.music_charts) {
+            Ok(options) => Ok(options
+                .iter()
+                .map(|option| option.engine_json().into_owned())
+                .collect()),
+            Err(AppError::BadRequest(message)) => Err(message),
+            Err(other) => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn batch_items_get_the_chart_they_refer_to() {
+        let options = batch_engine_options(
+            r##"{"a":"#00002: 4\r\n\"\u8c31\"","b":"B"}"##,
+            r#"[ { "music_id":1,"music_chart_ref":"a"}, {"music_chart_ref":"b","music_chart":null},
+                {"music_chart_ref":"a"}, {"music_chart":"own"}, {"music_chart_ref":null}, {} ]"#,
+        )
+        .unwrap();
+        let charts = options
+            .iter()
+            .map(|json| {
+                // The bridge takes the first of two equal keys.
+                let first = json.find(r#""music_chart":"#).map(|at| &json[at..]);
+                first.map(|rest| {
+                    sonic_rs::get_from_str(&format!("{{{rest}"), ["music_chart"])
+                        .unwrap()
+                        .as_raw_str()
+                        .to_owned()
+                })
+            })
+            .collect::<Vec<_>>();
+        let a = r##""#00002: 4\r\n\"\u8c31\"""##;
+        assert_eq!(
+            charts,
+            [
+                Some(a),
+                Some(r#""B""#),
+                Some(a),
+                Some(r#""own""#),
+                None,
+                None
+            ]
+            .map(|chart| chart.map(str::to_owned))
+        );
+        assert!(options[0].contains(r#""music_id":1"#));
+        assert_eq!(options[5], "{}");
+    }
+
+    #[test]
+    fn bad_batch_chart_references_are_rejected() {
+        for (charts, options, expected) in [
+            (
+                r#"{"a":"A"}"#,
+                r#"[{},{"music_chart_ref":"b"}]"#,
+                r#"batch_options[1]: music_chart_ref "b" is not in music_charts"#,
+            ),
+            (
+                r#"{"a":"A"}"#,
+                r#"[{"music_chart_ref":"a","music_chart":"A"}]"#,
+                "batch_options[0] has both",
+            ),
+            (
+                r#"{"a":1}"#,
+                "[{}]",
+                r#"music_charts["a"] must be a string"#,
+            ),
+            (
+                "{}",
+                r#"[{"music_chart_ref":1}]"#,
+                "invalid batch_options[0]",
+            ),
+        ] {
+            let message = batch_engine_options(charts, options).unwrap_err();
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]

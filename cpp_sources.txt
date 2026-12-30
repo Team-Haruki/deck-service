@@ -23,10 +23,13 @@ deck-recommend/find-best-cards-xbb.cpp
 deck-recommend/find-target-bonus-cards-dfs.cpp
 deck-recommend/find-worldbloom-target-bonus-cards-dfs.cpp
 deck-recommend/mysekai-deck-recommend.cpp
+deck-recommend/recommend-chart-score.cpp
 event-point/card-bloom-event-calculator.cpp
 event-point/card-event-calculator.cpp
 event-point/event-calculator.cpp
 event-point/event-service.cpp
+live-score/chart-parser.cpp
+live-score/chart-scorer.cpp
 live-score/live-exact-calculator.cpp
 live-score/live-calculator.cpp
 music-recommend/music-recommend.cpp

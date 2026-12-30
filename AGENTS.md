@@ -126,6 +126,8 @@ Batch `/recommend` picks its execution strategy from `DECK_ENGINE_THREADS`:
 - **`= 1` (default)**: items fan out across the Rust `EnginePool` using scoped worker threads, one engine slot per worker.
 - **`> 1`**: the whole batch is sent as one JSON array through a single native FFI call (`deck_recommend_recommend_batch_with_context_n`), letting the C++ engine parallelize internally; results are merged back per-item by `merge_native_batch_results` in `handlers.rs`.
 
+Items may share a chart from the request's `music_charts` through `music_chart_ref` (`resolve_batch_charts`). The chart text is copied into an item's options only when a worker takes the item, so such batches always use the engine pool.
+
 ## Binary Protocol
 
 `/cache_userdata` and batch `/recommend` (content-type `application/octet-stream`) use zstd-compressed, length-prefixed segments: 4-byte big-endian length + payload per segment.
